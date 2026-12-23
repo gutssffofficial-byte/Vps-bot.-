@@ -60,8 +60,9 @@ async function sendDetails(member, r) {
     .addFields(
       { name: 'Server', value: `${r.name} (#${r.id})`, inline: true },
       { name: 'Plan', value: `${r.cores} vCPU · ${r.memory} MB RAM · ${r.disk_size} GB`, inline: true },
-      { name: 'SSH Access', value: `\`ssh root@${r.ip}\`` },
-      { name: 'Password', value: `||\`${r.password}\`||` },
+      { name: 'IP Address', value: `\`${r.ip}\`` },
+      { name: 'Username', value: '`root`', inline: true },
+      { name: 'Password', value: `||\`${r.password}\`||`, inline: true },
       { name: 'Security', value: 'Change your password after the first login and never share it.' },
       { name: 'Acceptable Use', value: POLICY });
   try {
@@ -243,6 +244,8 @@ async function checkUsage() {
       if (!reason || hit.done) continue;
       if (!ALERT_ONLY) await api(`/servers/${s.id}/action`, { method: 'POST', body: { action: 'stop' } });
       hit.done = true;
+      console.log(new Date().toISOString(), ALERT_ONLY ? 'ALERT' : 'STOPPED',
+        `#${s.id} VMID ${s.vmid} ${s.name} owner=${s.owner_name} CPU ${cpu}% RAM ${ram}% - ${reason}`);
       await notifyAdmins(card(ALERT_ONLY ? 'Usage Alert' : 'Server Stopped Automatically', reason,
         ALERT_ONLY ? COLOR.warn : COLOR.error).addFields(
         { name: 'Server', value: `${s.name} (#${s.id}, VMID ${s.vmid})` },
