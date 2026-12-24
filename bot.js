@@ -74,7 +74,7 @@ async function sendDetails(member, r) {
 }
 
 const TITLES = {
-  list: 'Server List', templates: 'Templates', nodes: 'Node Status', create: 'Server Deployed',
+  list: 'Server List', usage: 'Resource Monitor', templates: 'Templates', nodes: 'Node Status', create: 'Server Deployed',
   suspend: 'Server Suspended', unsuspend: 'Server Restored', relocate: 'Server Relocated', delete: 'Server Deleted',
 };
 
@@ -85,6 +85,21 @@ const handlers = {
     return servers.filter(s => `${s.name} ${s.owner_name}`.toLowerCase().includes(q))
       .map(s => `${s.status === 'running' ? '🟢' : '🔴'} **#${s.id} ${s.name}** · VMID ${s.vmid} · ${s.node_name} · ${s.owner_name}`)
       .join('\n') || 'No servers found.';
+  },
+
+  async usage() {
+    const head = `Mode: **${ALERT_ONLY ? 'alert only' : 'auto stop'}** · CPU > ${CPU_LIMIT}% or RAM > ${RAM_LIMIT}% for ${LIMIT_MINUTES} min\n` +
+      `Last full check: ${lastRun ? `<t:${Math.floor(lastRun / 1000)}:R>` : 'not finished yet'}\n` +
+      (lastError ? `⚠️ Last error: ${lastError}\n` : '');
+    const rows = (await api('/dashboard')).servers.map(s => {
+      const h = seen.get(s.id);
+      const since = h && (h.high || h.miner);
+      const state = exempt.has(s.id) ? 'exempt' : s.is_suspended ? 'suspended' : !h ? 'no reading yet'
+        : `CPU ${h.cpu}% · RAM ${h.ram}% · ${h.status || 'unknown'}` +
+          (since ? ` · over limit ${Math.floor((Date.now() - since) / 60_000)} min` : '');
+      return `**#${s.id} ${s.name}** · ${state}`;
+    });
+    return head + (rows.join('\n') || 'No servers found.');
   },
 
   async templates() {
@@ -166,6 +181,7 @@ const command = new SlashCommandBuilder()
   .setName('vps').setDescription('VPS management')
   .addSubcommand(s => s.setName('list').setDescription('List servers')
     .addStringOption(opt('search', 'Server or owner name', false)))
+  .addSubcommand(s => s.setName('usage').setDescription('Show what the monitor sees'))
   .addSubcommand(s => s.setName('templates').setDescription('List templates'))
   .addSubcommand(s => s.setName('nodes').setDescription('Show node status'))
   .addSubcommand(s => s.setName('create').setDescription('Deploy a server for a user')
@@ -218,49 +234,72 @@ async function autocomplete(i) {
 }
 
 // --- Resource limit and anti-mining monitor ---
-const over = new Map(); // server id -> { high, miner, done }
+const seen = new Map(); // server id -> latest reading and timers
+let lastRun = 0, lastError = '';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const due = (since, minutes) => since && Date.now() - since >= minutes * 60_000;
 const notifyAdmins = embed => Promise.all([...admins].map(id => client.users.send(id, { embeds: [embed] }).catch(() => {})));
 
+async function readUsage(id) {
+  const res = await api(`/servers/${id}/status`);
+  const st = res.cpu !== undefined || res.cpu_usage !== undefined ? res : res.data || res;
+  const cpu = Number(st.cpu ?? st.cpu_usage) * 100;
+  const ram = st.maxmem ? (st.mem / st.maxmem) * 100 : Number(st.mem_usage) * 100;
+  if (!Number.isFinite(cpu) && !Number.isFinite(ram)) {
+    throw new Error(`No CPU/RAM data from panel: ${JSON.stringify(res).slice(0, 150)}`);
+  }
+  return { cpu: Math.round(cpu || 0), ram: Math.round(ram || 0), status: st.status };
+}
+
 async function checkUsage() {
   const { servers } = await api('/dashboard');
+  const stale = 5 * 60_000 + servers.length * 2000;
+  let error = '';
   for (const s of servers) {
-    if (s.status !== 'running' || exempt.has(s.id)) { over.delete(s.id); continue; }
+    if (exempt.has(s.id) || s.is_suspended) { seen.delete(s.id); continue; }
+    await sleep(1000); // stay under the API rate limit
     try {
-      await sleep(1000); // stay under the API rate limit
-      const st = await api(`/servers/${s.id}/status`);
-      const cpu = Math.round(st.cpu * 100);
-      const ram = st.maxmem ? Math.round((st.mem / st.maxmem) * 100) : 0;
-      const high = (CPU_LIMIT && cpu > CPU_LIMIT) || (RAM_LIMIT && ram > RAM_LIMIT);
-      const miner = MINER_CPU && cpu >= MINER_CPU;
-      if (!high && !miner) { over.delete(s.id); continue; }
-      const hit = over.get(s.id) || {};
-      hit.high = high ? hit.high || Date.now() : 0;
-      hit.miner = miner ? hit.miner || Date.now() : 0;
-      over.set(s.id, hit);
+      const u = await readUsage(s.id);
+      const now = Date.now();
+      let hit = seen.get(s.id);
+      if (!hit || now - hit.at > stale || u.status === 'stopped') hit = { lows: 0 };
+      Object.assign(hit, u, { at: now });
+      seen.set(s.id, hit);
+      if (u.status === 'stopped') continue;
+      const high = (CPU_LIMIT && u.cpu > CPU_LIMIT) || (RAM_LIMIT && u.ram > RAM_LIMIT);
+      const miner = MINER_CPU && u.cpu >= MINER_CPU;
+      if (!high && !miner) { // a single low reading does not reset the timer
+        if (++hit.lows >= 2) Object.assign(hit, { high: 0, miner: 0, done: false });
+        continue;
+      }
+      hit.lows = 0;
+      hit.high = high ? hit.high || now : 0;
+      hit.miner = miner ? hit.miner || now : 0;
+      console.log(`OVER #${s.id} CPU ${u.cpu}% RAM ${u.ram}% for ${Math.floor((now - (hit.high || hit.miner)) / 60_000)} min`);
       const reason = due(hit.miner, MINER_MINUTES) ? 'Suspected crypto mining (sustained very high CPU).'
         : due(hit.high, LIMIT_MINUTES) ? 'Resource limit exceeded.' : null;
       if (!reason || hit.done) continue;
       if (!ALERT_ONLY) await api(`/servers/${s.id}/action`, { method: 'POST', body: { action: 'stop' } });
-      hit.done = true;
+      if (ALERT_ONLY) hit.done = true; else hit.high = hit.miner = 0; // restart the timer
       console.log(new Date().toISOString(), ALERT_ONLY ? 'ALERT' : 'STOPPED',
-        `#${s.id} VMID ${s.vmid} ${s.name} owner=${s.owner_name} CPU ${cpu}% RAM ${ram}% - ${reason}`);
+        `#${s.id} VMID ${s.vmid} ${s.name} owner=${s.owner_name} CPU ${u.cpu}% RAM ${u.ram}% - ${reason}`);
       await notifyAdmins(card(ALERT_ONLY ? 'Usage Alert' : 'Server Stopped Automatically', reason,
         ALERT_ONLY ? COLOR.warn : COLOR.error).addFields(
         { name: 'Server', value: `${s.name} (#${s.id}, VMID ${s.vmid})` },
         { name: 'Owner', value: String(s.owner_name), inline: true },
         { name: 'Node', value: String(s.node_name), inline: true },
-        { name: 'Usage', value: `CPU ${cpu}% · RAM ${ram}%`, inline: true }));
+        { name: 'Usage', value: `CPU ${u.cpu}% · RAM ${u.ram}%`, inline: true }));
     } catch (e) {
-      over.delete(s.id);
-      console.error(`Usage check #${s.id}:`, e.message);
+      error = `#${s.id}: ${e.message}`;
+      console.error('Usage check', error);
     }
   }
+  lastError = error;
+  lastRun = Date.now();
 }
 
 async function monitor() {
-  await checkUsage().catch(e => console.error('Monitor:', e.message));
+  await checkUsage().catch(e => { lastError = e.message; console.error('Monitor:', e.message); });
   setTimeout(monitor, 60_000);
 }
 
