@@ -4,6 +4,7 @@ const { randomBytes } = require('node:crypto');
 const createAccount = require('./accounts');
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 
 const env = process.env;
 for (const k of ['DISCORD_TOKEN', 'GUILD_ID', 'ADMIN_IDS', 'PANEL_URL', 'ATYRO_API_KEY']) {
@@ -18,6 +19,7 @@ const COLOR = { info: 0x5865f2, ok: 0x57f287, warn: 0xfee75c, error: 0xed4245 };
 const LIMITS_FILE = path.join(__dirname, 'limits.json');
 let saved = {};
 try { saved = JSON.parse(fs.readFileSync(LIMITS_FILE, 'utf8')); } catch {}
+const save = () => { try { fs.writeFileSync(LIMITS_FILE, JSON.stringify(saved)); return true; } catch { return false; } };
 let CPU_LIMIT = Number(saved.cpu ?? env.CPU_LIMIT ?? 40);          // percent, 0 = off
 let RAM_LIMIT = Number(saved.ram ?? env.RAM_LIMIT ?? 40);          // percent, 0 = off
 let LIMIT_MINUTES = Number(saved.minutes ?? env.LIMIT_MINUTES ?? 7);
@@ -85,6 +87,47 @@ async function sendDetails(member, r, account) {
   }
 }
 
+// the bot's own server is never touched by bulk actions or the monitor
+const myIps = Object.values(os.networkInterfaces()).flat().map(n => n.address);
+const protectedServer = s => exempt.has(s.id)
+  || [s.name, s.hostname].some(n => n && n.toLowerCase() === os.hostname().toLowerCase())
+  || [s.ip, s.ip_address].some(ip => ip && myIps.includes(String(ip).split('/')[0]));
+
+// --- Bulk actions ---
+const power = (id, action) => api(`/servers/${id}/action`, { method: 'POST', body: { action } });
+const targets = async () => (await api('/dashboard')).servers.filter(s => !protectedServer(s) && !s.is_suspended);
+const names = list => list.map(s => `#${s.id} ${s.name}`).join(', ') || 'none';
+const report = (verb, r) => `${verb}: **${r.done.length}**` + (r.failed.length ? `\nFailed: ${r.failed.join(' | ')}` : '');
+let idlePreview = null;
+
+async function bulk(list, run) { // one server per second
+  const done = [], failed = [];
+  for (const item of list) {
+    try { await run(item); done.push(item); }
+    catch (e) { failed.push(`#${item.id}: ${e.message}`); }
+    await sleep(1000);
+  }
+  return { done, failed };
+}
+
+async function runningServers() {
+  const list = [];
+  const r = await bulk(await targets(), async s => {
+    const u = await readUsage(s.id);
+    if (u.status !== 'stopped') list.push({ ...s, ...u });
+  });
+  return { list, failed: r.failed };
+}
+
+async function stopServers(list) {
+  const r = await bulk(list, async s => {
+    await power(s.id, 'stop');
+    saved.stopped = [...new Set([...(saved.stopped || []), s.id])];
+    save();
+  });
+  return report('Stopped', r);
+}
+
 async function provision(o, userId, account) {
   const name = clean(o.getString('name'));
   let r;
@@ -108,7 +151,8 @@ async function provision(o, userId, account) {
 }
 
 const TITLES = {
-  announce: 'Announcement Sent', limits: 'Resource Limits',
+  announce: 'Announcement Sent', stopall: 'Stop All', stopidle: 'Idle Servers', startall: 'Start All',
+  suspendall: 'Maintenance Suspend', unsuspendall: 'Maintenance Restore', limits: 'Resource Limits',
   newuser: 'Account and Server Created',
   list: 'Server List', usage: 'Resource Monitor', templates: 'Templates', nodes: 'Node Status', create: 'Server Deployed',
   suspend: 'Server Suspended', unsuspend: 'Server Restored', relocate: 'Server Relocated', delete: 'Server Deleted',
@@ -130,7 +174,7 @@ const handlers = {
     const rows = (await api('/dashboard')).servers.map(s => {
       const h = seen.get(s.id);
       const since = h && (h.high || h.miner);
-      const state = exempt.has(s.id) ? 'exempt' : s.is_suspended ? 'suspended' : !h ? 'no reading yet'
+      const state = protectedServer(s) ? 'exempt' : s.is_suspended ? 'suspended' : !h ? 'no reading yet'
         : `CPU ${h.cpu}% · RAM ${h.ram}% · ${h.status || 'unknown'}` +
           (since ? ` · over limit ${Math.floor((Date.now() - since) / 60_000)} min` : '');
       return `**#${s.id} ${s.name}** · ${state}`;
@@ -163,14 +207,83 @@ const handlers = {
       RAM_LIMIT = ram ?? RAM_LIMIT;
       LIMIT_MINUTES = minutes ?? LIMIT_MINUTES;
       seen.clear(); // timers start again with the new limits
-      try {
-        fs.writeFileSync(LIMITS_FILE, JSON.stringify({ cpu: CPU_LIMIT, ram: RAM_LIMIT, minutes: LIMIT_MINUTES }));
-        note = '\nSaved.';
-      } catch {
-        note = '\n⚠️ Not saved, so it resets on restart. limits.json is not writable.';
-      }
+      Object.assign(saved, { cpu: CPU_LIMIT, ram: RAM_LIMIT, minutes: LIMIT_MINUTES });
+      note = save() ? '\nSaved.' : '\n⚠️ Not saved, so it resets on restart. limits.json is not writable.';
     }
     return `**Limits:** ${describeLimits()}\nMining rule (separate): CPU ≥ ${MINER_CPU}% for ${MINER_MINUTES} min${note}`;
+  },
+
+  async stopall(o) {
+    const { list, failed } = await runningServers();
+    const unread = failed.length ? `\n⚠️ Could not read: ${failed.join(' | ')}` : '';
+    if (!o.getBoolean('confirm')) {
+      return `**Preview:** ${list.length} running servers would be stopped.\n${names(list)}\nRun again with confirm: True.${unread}`;
+    }
+    return (await stopServers(list)) + unread;
+  },
+
+  async stopidle(o) {
+    if (o.getBoolean('confirm')) {
+      if (!idlePreview || Date.now() - idlePreview.at > 10 * 60_000) {
+        throw new Error('Run /vps stopidle without confirm first and check the list.');
+      }
+      const list = idlePreview.list;
+      idlePreview = null;
+      return stopServers(list);
+    }
+    const maxCpu = o.getInteger('cpu') ?? 3;
+    const first = (await runningServers()).list;
+    await sleep(60_000); // second sample, to measure network traffic
+    const idle = [];
+    await bulk(first, async s => {
+      const u = await readUsage(s.id);
+      const kbs = (u.net - s.net) / 1024 / Math.max(1, (u.at - s.at) / 1000);
+      if (u.status !== 'stopped' && u.uptime > 3600 && s.cpu < maxCpu && u.cpu < maxCpu && kbs < 5) {
+        idle.push({ ...s, line: `#${s.id} ${s.name} · CPU ${u.cpu}% · RAM ${u.ram}% · ${Math.max(0, kbs).toFixed(1)} KB/s` });
+      }
+    });
+    if (!idle.length) return 'No idle servers found.';
+    idlePreview = { at: Date.now(), list: idle };
+    return `**${idle.length} idle servers** (CPU below ${maxCpu}%, network below 5 KB/s):\n${idle.map(s => s.line).join('\n')}\n\n` +
+      '⚠️ Small bots and websites can look idle. To stop this list, run /vps stopidle confirm: True';
+  },
+
+  async startall() {
+    const ids = saved.stopped || [];
+    const list = (await api('/dashboard')).servers.filter(s => ids.includes(s.id) && !s.is_suspended);
+    if (!list.length) return 'Nothing to start. This only starts servers stopped by stopall or stopidle.';
+    const r = await bulk(list, s => power(s.id, 'start'));
+    saved.stopped = ids.filter(id => !r.done.some(s => s.id === id));
+    save();
+    return report('Started', r);
+  },
+
+  async suspendall(o) {
+    if (!o.getBoolean('confirm')) {
+      const list = await targets();
+      return `**Preview:** ${list.length} servers would be suspended.\n${names(list)}\nRun again with confirm: True.`;
+    }
+    if (!save()) throw new Error('limits.json is not writable, so the servers could not be restored later.');
+    const running = new Set((await runningServers()).list.map(s => s.id));
+    const reason = o.getString('reason') || 'Scheduled maintenance';
+    const r = await bulk(await targets(), async s => {
+      await api(`/servers/${s.id}/suspend`, { method: 'POST', body: { reason } });
+      saved.suspended = [...(saved.suspended || []).filter(x => x.id !== s.id), { id: s.id, running: running.has(s.id) }];
+      save();
+    });
+    return report('Suspended', r) + '\nRestore them with /vps unsuspendall.';
+  },
+
+  async unsuspendall() {
+    const list = saved.suspended || [];
+    if (!list.length) return 'Nothing to restore. This only restores servers suspended by suspendall.';
+    const r = await bulk(list, async x => {
+      await api(`/servers/${x.id}/unsuspend`, { method: 'POST', body: {} });
+      if (x.running) await power(x.id, 'start');
+    });
+    saved.suspended = list.filter(x => !r.done.includes(x));
+    save();
+    return report('Restored', r);
   },
 
   async templates() {
@@ -269,6 +382,16 @@ const command = new SlashCommandBuilder()
     .addIntegerOption(opt('cpu', 'CPU percent, 0 = off', false))
     .addIntegerOption(opt('ram', 'RAM percent, 0 = off', false))
     .addIntegerOption(opt('minutes', 'Minutes over the limit before stopping', false)))
+  .addSubcommand(s => s.setName('stopall').setDescription('Stop all running servers')
+    .addBooleanOption(opt('confirm', 'True to run, empty to preview', false)))
+  .addSubcommand(s => s.setName('stopidle').setDescription('Find and stop unused servers')
+    .addBooleanOption(opt('confirm', 'True to stop the previewed list', false))
+    .addIntegerOption(opt('cpu', 'Idle if CPU is below this percent (default 3)', false)))
+  .addSubcommand(s => s.setName('startall').setDescription('Start servers stopped by stopall or stopidle'))
+  .addSubcommand(s => s.setName('suspendall').setDescription('Suspend all servers for maintenance')
+    .addBooleanOption(opt('confirm', 'True to run, empty to preview', false))
+    .addStringOption(opt('reason', 'Reason', false)))
+  .addSubcommand(s => s.setName('unsuspendall').setDescription('Restore servers suspended by suspendall'))
   .addSubcommand(s => s.setName('templates').setDescription('List templates'))
   .addSubcommand(s => s.setName('nodes').setDescription('Show node status'))
   .addSubcommand(s => sizeOptions(s.setName('newuser').setDescription('New panel account + server')
@@ -351,7 +474,8 @@ async function readUsage(id) {
   if (!Number.isFinite(cpu) && !Number.isFinite(ram)) {
     throw new Error(`No CPU/RAM data from panel: ${JSON.stringify(res).slice(0, 150)}`);
   }
-  return { cpu: Math.round(cpu || 0), ram: Math.round(ram || 0), status: st.status };
+  return { cpu: Math.round(cpu || 0), ram: Math.round(ram || 0), status: st.status,
+    net: (st.netin || 0) + (st.netout || 0), uptime: st.uptime || 0, at: Date.now() };
 }
 
 async function checkUsage() {
@@ -359,7 +483,7 @@ async function checkUsage() {
   const stale = 5 * 60_000 + servers.length * 2000;
   let error = '';
   for (const s of servers) {
-    if (exempt.has(s.id) || s.is_suspended) { seen.delete(s.id); continue; }
+    if (protectedServer(s) || s.is_suspended) { seen.delete(s.id); continue; }
     await sleep(1000); // stay under the API rate limit
     try {
       const u = await readUsage(s.id);
