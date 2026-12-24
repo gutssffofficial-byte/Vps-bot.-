@@ -1,6 +1,9 @@
 // VPS Manager Bot for Atyro panel (discord.js v14, Node 20.6+)
-const { Client, Events, GatewayIntentBits, SlashCommandBuilder, EmbedBuilder, MessageFlags } = require('discord.js');
+const { Client, Events, GatewayIntentBits, SlashCommandBuilder, EmbedBuilder, MessageFlags, Routes } = require('discord.js');
 const { randomBytes } = require('node:crypto');
+const createAccount = require('./accounts');
+const fs = require('node:fs');
+const path = require('node:path');
 
 const env = process.env;
 for (const k of ['DISCORD_TOKEN', 'GUILD_ID', 'ADMIN_IDS', 'PANEL_URL', 'ATYRO_API_KEY']) {
@@ -11,17 +14,24 @@ const BASE = env.PANEL_URL.replace(/\/+$/, '') + '/api';
 const BRAND = env.BRAND_NAME || 'VPS Hosting';
 const COLOR = { info: 0x5865f2, ok: 0x57f287, warn: 0xfee75c, error: 0xed4245 };
 
-const CPU_LIMIT = Number(env.CPU_LIMIT ?? 40);          // percent, 0 = off
-const RAM_LIMIT = Number(env.RAM_LIMIT ?? 40);          // percent, 0 = off
-const LIMIT_MINUTES = Number(env.LIMIT_MINUTES ?? 7);
+// limits set with /vps limits are kept in limits.json
+const LIMITS_FILE = path.join(__dirname, 'limits.json');
+let saved = {};
+try { saved = JSON.parse(fs.readFileSync(LIMITS_FILE, 'utf8')); } catch {}
+let CPU_LIMIT = Number(saved.cpu ?? env.CPU_LIMIT ?? 40);          // percent, 0 = off
+let RAM_LIMIT = Number(saved.ram ?? env.RAM_LIMIT ?? 40);          // percent, 0 = off
+let LIMIT_MINUTES = Number(saved.minutes ?? env.LIMIT_MINUTES ?? 7);
 const MINER_CPU = Number(env.MINER_CPU ?? 90);          // suspected mining, 0 = off
 const MINER_MINUTES = Number(env.MINER_MINUTES ?? 3);
 const ALERT_ONLY = env.LIMIT_ACTION === 'alert';
 const exempt = new Set((env.EXEMPT_IDS || '').split(',').map(Number));
 
-const limits = [CPU_LIMIT && `CPU above ${CPU_LIMIT}%`, RAM_LIMIT && `RAM above ${RAM_LIMIT}%`].filter(Boolean).join(' or ');
-const POLICY = 'Cryptocurrency mining is strictly prohibited.' + (limits && !ALERT_ONLY
-  ? ` Servers with ${limits} for ${LIMIT_MINUTES} consecutive minutes are stopped automatically.` : '');
+const policy = () => {
+  const limits = [CPU_LIMIT && `CPU above ${CPU_LIMIT}%`, RAM_LIMIT && `RAM above ${RAM_LIMIT}%`].filter(Boolean).join(' or ');
+  return 'Cryptocurrency mining is strictly prohibited.' + (limits && !ALERT_ONLY
+    ? ` Servers with ${limits} for ${LIMIT_MINUTES} consecutive minutes are stopped automatically.` : '');
+};
+const describeLimits = () => `CPU ${CPU_LIMIT ? `> ${CPU_LIMIT}%` : 'off'} or RAM ${RAM_LIMIT ? `> ${RAM_LIMIT}%` : 'off'} for ${LIMIT_MINUTES} min`;
 
 async function api(path, { method = 'GET', body, timeout = 30_000 } = {}) {
   const res = await fetch(BASE + path, {
@@ -55,7 +65,7 @@ async function deploy(templateId, body) {
   return { ...r, password };
 }
 
-async function sendDetails(member, r) {
+async function sendDetails(member, r, account) {
   const dm = card('Your server is ready', `Hello ${member.username}, your VPS has been deployed successfully.`, COLOR.ok)
     .addFields(
       { name: 'Server', value: `${r.name} (#${r.id})`, inline: true },
@@ -63,8 +73,10 @@ async function sendDetails(member, r) {
       { name: 'IP Address', value: `\`${r.ip}\`` },
       { name: 'Username', value: '`root`', inline: true },
       { name: 'Password', value: `||\`${r.password}\`||`, inline: true },
-      { name: 'Security', value: 'Change your password after the first login and never share it.' },
-      { name: 'Acceptable Use', value: POLICY });
+      ...(account ? [{ name: 'Panel Login', value: `${env.PANEL_URL.replace(/\/+$/, '')}\n` +
+        `Email: \`${account.email}\`\nPassword: ||\`${account.password}\`||` }] : []),
+      { name: 'Security', value: 'Change your passwords after the first login and never share them.' },
+      { name: 'Acceptable Use', value: policy() });
   try {
     await member.send({ embeds: [dm] });
     return { note: 'Login details were sent to the user by direct message.', extra: [] };
@@ -73,7 +85,31 @@ async function sendDetails(member, r) {
   }
 }
 
+async function provision(o, userId, account) {
+  const name = clean(o.getString('name'));
+  let r;
+  try {
+    r = await deploy(o.getInteger('template'), {
+      userId, name, hostname: name,
+      cores: o.getInteger('cores') ?? undefined,
+      memory: o.getInteger('ram') ?? undefined,
+      disk_size: o.getInteger('disk') ?? undefined,
+      duration_days: o.getInteger('days') ?? undefined,
+    });
+  } catch (e) {
+    if (!account) throw e;
+    const why = e.name === 'TimeoutError' ? 'The panel did not respond in time. Check /vps list first.' : e.message;
+    throw new Error(`${why}\nThe account was created: ${account.email} / ||${account.password}||\n` +
+      `To retry, run /vps create with email: ${account.email}`);
+  }
+  const { note, extra } = await sendDetails(o.getUser('member'), r, account);
+  const created = account ? `\nNew panel account: \`${account.email}\`` : '';
+  return { text: `**${r.name}** (#${r.id}, VMID ${r.vmid}) is now online.${created}\n${note}`, extra };
+}
+
 const TITLES = {
+  announce: 'Announcement Sent', limits: 'Resource Limits',
+  newuser: 'Account and Server Created',
   list: 'Server List', usage: 'Resource Monitor', templates: 'Templates', nodes: 'Node Status', create: 'Server Deployed',
   suspend: 'Server Suspended', unsuspend: 'Server Restored', relocate: 'Server Relocated', delete: 'Server Deleted',
 };
@@ -88,7 +124,7 @@ const handlers = {
   },
 
   async usage() {
-    const head = `Mode: **${ALERT_ONLY ? 'alert only' : 'auto stop'}** · CPU > ${CPU_LIMIT}% or RAM > ${RAM_LIMIT}% for ${LIMIT_MINUTES} min\n` +
+    const head = `Mode: **${ALERT_ONLY ? 'alert only' : 'auto stop'}** · ${describeLimits()}\n` +
       `Last full check: ${lastRun ? `<t:${Math.floor(lastRun / 1000)}:R>` : 'not finished yet'}\n` +
       (lastError ? `⚠️ Last error: ${lastError}\n` : '');
     const rows = (await api('/dashboard')).servers.map(s => {
@@ -102,6 +138,41 @@ const handlers = {
     return head + (rows.join('\n') || 'No servers found.');
   },
 
+  async announce(o) {
+    const role = o.getRole('role');
+    if (role.id === env.GUILD_ID) throw new Error('Choose your customer role, not @everyone.');
+    const text = o.getString('message').replace(/\\n/g, '\n');
+    const message = card(o.getString('title') || 'Announcement', text);
+    let result;
+    try {
+      result = await dmRole(role.id, message);
+    } catch (e) {
+      throw new Error(`Could not read server members: ${e.message}. Enable "Server Members Intent" in the Discord Developer Portal.`);
+    }
+    if (!result.sent && !result.failed) throw new Error('No members have this role.');
+    return `Direct messages: ${result.sent} sent, ${result.failed} failed.`;
+  },
+
+  async limits(o) {
+    const cpu = o.getInteger('cpu'), ram = o.getInteger('ram'), minutes = o.getInteger('minutes');
+    if ([cpu, ram].some(v => v !== null && (v < 0 || v > 100))) throw new Error('CPU and RAM must be 0 to 100 (0 = off).');
+    if (minutes !== null && (minutes < 1 || minutes > 1440)) throw new Error('Minutes must be 1 to 1440.');
+    let note = '';
+    if (cpu !== null || ram !== null || minutes !== null) {
+      CPU_LIMIT = cpu ?? CPU_LIMIT;
+      RAM_LIMIT = ram ?? RAM_LIMIT;
+      LIMIT_MINUTES = minutes ?? LIMIT_MINUTES;
+      seen.clear(); // timers start again with the new limits
+      try {
+        fs.writeFileSync(LIMITS_FILE, JSON.stringify({ cpu: CPU_LIMIT, ram: RAM_LIMIT, minutes: LIMIT_MINUTES }));
+        note = '\nSaved.';
+      } catch {
+        note = '\n⚠️ Not saved, so it resets on restart. limits.json is not writable.';
+      }
+    }
+    return `**Limits:** ${describeLimits()}\nMining rule (separate): CPU ≥ ${MINER_CPU}% for ${MINER_MINUTES} min${note}`;
+  },
+
   async templates() {
     const { templates } = await api('/admin/templates');
     return templates.map(t => `**#${t.id} ${t.name}** · ${t.type.toUpperCase()} · ${t.node_name} · ${t.available_ips} free IPs`)
@@ -113,19 +184,21 @@ const handlers = {
     return nodes.map(n => `${n.status === 'online' ? '🟢' : '🔴'} **${n.name}** · ${n.status}`).join('\n') || 'No nodes found.';
   },
 
+  // new panel account (novauser-N) + server
+  async newuser(o) {
+    // check the template first, so a failed deploy does not leave an unused account
+    const t = (await api('/admin/templates')).templates.find(x => x.id === o.getInteger('template'));
+    if (!t) throw new Error('Template not found.');
+    if (t.available_ips === 0) throw new Error('This template has no free IP addresses.');
+    const account = await createAccount(api);
+    return provision(o, account.id, account);
+  },
+
+  // server for an existing panel account
   async create(o) {
     const { user } = await api(`/users/email/${encodeURIComponent(o.getString('email'))}`);
-    if (!user) throw new Error('No panel account exists for this email address.');
-    const name = clean(o.getString('name'));
-    const r = await deploy(o.getInteger('template'), {
-      userId: user.id, name, hostname: name,
-      cores: o.getInteger('cores') ?? undefined,
-      memory: o.getInteger('ram') ?? undefined,
-      disk_size: o.getInteger('disk') ?? undefined,
-      duration_days: o.getInteger('days') ?? undefined,
-    });
-    const { note, extra } = await sendDetails(o.getUser('member'), r);
-    return { text: `**${r.name}** (#${r.id}, VMID ${r.vmid}) is now online.\n${note}`, extra };
+    if (!user) throw new Error('No panel account exists for this email address. Use /vps newuser instead.');
+    return provision(o, user.id);
   },
 
   async suspend(o) {
@@ -177,22 +250,36 @@ const opt = (name, desc, required = true) => o => o.setName(name).setDescription
 const pick = (name, desc) => o => opt(name, desc)(o).setAutocomplete(true);
 const member = opt('member', 'Discord user');
 
+const sizeOptions = s => s
+  .addIntegerOption(opt('cores', 'CPU cores', false))
+  .addIntegerOption(opt('ram', 'RAM in MB', false))
+  .addIntegerOption(opt('disk', 'Disk in GB', false))
+  .addIntegerOption(opt('days', 'Validity in days', false));
+
 const command = new SlashCommandBuilder()
   .setName('vps').setDescription('VPS management')
   .addSubcommand(s => s.setName('list').setDescription('List servers')
     .addStringOption(opt('search', 'Server or owner name', false)))
   .addSubcommand(s => s.setName('usage').setDescription('Show what the monitor sees'))
+  .addSubcommand(s => s.setName('announce').setDescription('Send a direct message to all customers')
+    .addStringOption(opt('message', 'Text. Type \\n for a new line'))
+    .addRoleOption(opt('role', 'Customer role to message'))
+    .addStringOption(opt('title', 'Title', false)))
+  .addSubcommand(s => s.setName('limits').setDescription('Show or change the CPU and RAM limits')
+    .addIntegerOption(opt('cpu', 'CPU percent, 0 = off', false))
+    .addIntegerOption(opt('ram', 'RAM percent, 0 = off', false))
+    .addIntegerOption(opt('minutes', 'Minutes over the limit before stopping', false)))
   .addSubcommand(s => s.setName('templates').setDescription('List templates'))
   .addSubcommand(s => s.setName('nodes').setDescription('Show node status'))
-  .addSubcommand(s => s.setName('create').setDescription('Deploy a server for a user')
+  .addSubcommand(s => sizeOptions(s.setName('newuser').setDescription('New panel account + server')
     .addUserOption(member)
-    .addStringOption(opt('email', 'Panel account email'))
     .addIntegerOption(pick('template', 'Template'))
-    .addStringOption(opt('name', 'Server name'))
-    .addIntegerOption(opt('cores', 'CPU cores', false))
-    .addIntegerOption(opt('ram', 'RAM in MB', false))
-    .addIntegerOption(opt('disk', 'Disk in GB', false))
-    .addIntegerOption(opt('days', 'Validity in days', false)))
+    .addStringOption(opt('name', 'Server name'))))
+  .addSubcommand(s => sizeOptions(s.setName('create').setDescription('Server for an existing account')
+    .addUserOption(member)
+    .addStringOption(opt('email', 'Existing panel account email'))
+    .addIntegerOption(pick('template', 'Template'))
+    .addStringOption(opt('name', 'Server name'))))
   .addSubcommand(s => s.setName('suspend').setDescription('Suspend a server')
     .addIntegerOption(pick('id', 'Server'))
     .addStringOption(opt('reason', 'Reason', false)))
@@ -239,6 +326,22 @@ let lastRun = 0, lastError = '';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const due = (since, minutes) => since && Date.now() - since >= minutes * 60_000;
 const notifyAdmins = embed => Promise.all([...admins].map(id => client.users.send(id, { embeds: [embed] }).catch(() => {})));
+
+// DM every member of a role, one per second
+async function dmRole(roleId, embed) {
+  let after = '0', sent = 0, failed = 0;
+  for (;;) {
+    const page = await client.rest.get(Routes.guildMembers(env.GUILD_ID),
+      { query: new URLSearchParams({ limit: '1000', after }) });
+    for (const m of page) {
+      if (m.user.bot || !m.roles.includes(roleId)) continue;
+      try { await client.users.send(m.user.id, { embeds: [embed] }); sent++; } catch { failed++; }
+      await sleep(1000);
+    }
+    if (page.length < 1000) return { sent, failed };
+    after = page[page.length - 1].user.id;
+  }
+}
 
 async function readUsage(id) {
   const res = await api(`/servers/${id}/status`);
@@ -306,7 +409,7 @@ async function monitor() {
 client.once(Events.ClientReady, async () => {
   await client.application.commands.set([command.toJSON()], env.GUILD_ID);
   console.log(`Online: ${client.user.tag}`);
-  if (CPU_LIMIT || RAM_LIMIT || MINER_CPU) monitor();
+  monitor();
 });
 
 client.on(Events.InteractionCreate, async i => {
