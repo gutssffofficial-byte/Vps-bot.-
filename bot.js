@@ -242,7 +242,7 @@ const notifyAdmins = embed => Promise.all([...admins].map(id => client.users.sen
 
 async function readUsage(id) {
   const res = await api(`/servers/${id}/status`);
-  const st = res.cpu !== undefined || res.cpu_usage !== undefined ? res : res.data || res;
+  const st = [res, res.status, res.data].find(x => x?.cpu !== undefined || x?.cpu_usage !== undefined) || res;
   const cpu = Number(st.cpu ?? st.cpu_usage) * 100;
   const ram = st.maxmem ? (st.mem / st.maxmem) * 100 : Number(st.mem_usage) * 100;
   if (!Number.isFinite(cpu) && !Number.isFinite(ram)) {
