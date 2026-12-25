@@ -119,13 +119,23 @@ module.exports = x => {
     return code;
   }
 
-  // large channel message; the "#" lines show as big headings in Discord
-  const dropMessage = (code, c, status) => ({
-    content: `# 🎁 ${BRAND} CODE DROP 🎁\n## ${c.name} VPS\n` + (status
-      ? `# ~~${code}~~\n${status}`
-      : `# \`${code}\`\n## ⚡ First one to use /redeem wins!\nExpires <t:${Math.floor(c.until / 1000)}:R>`),
-    allowedMentions: { parse: [] },
-  });
+  // members with this role cannot claim giveaway codes
+  const BLOCKED_ROLE = x.env.BLOCKED_ROLE_ID || '1553365487889547304';
+  const isBlocked = m => !m || (m.roles.cache ? m.roles.cache.has(BLOCKED_ROLE) : m.roles.includes(BLOCKED_ROLE));
+
+  const dropMessage = (code, c, status) => {
+    const specs = [c.cores && `${c.cores} vCPU`, c.ram && `${c.ram} MB RAM`, c.disk && `${c.disk} GB Disk`].filter(Boolean).join(' · ');
+    const embed = card(`🎁 ${BRAND} VPS Giveaway`, status
+      ? `${status}\n\n~~\`${code}\`~~`
+      : `**The first eligible member to claim wins a free VPS.**\n## \`${code}\`\nClaim it with \`/redeem\``, status ? COLOR.warn : COLOR.info)
+      .addFields(
+        { name: 'Plan', value: c.name, inline: true },
+        { name: 'Specifications', value: specs || 'Standard', inline: true },
+        { name: 'Validity', value: c.days ? `${c.days} days` : 'Standard', inline: true },
+        { name: 'Code expires', value: `<t:${Math.floor(c.until / 1000)}:R>`, inline: true },
+        { name: 'Eligibility', value: `Not open to members with <@&${BLOCKED_ROLE}>`, inline: true });
+    return { content: '', embeds: [embed], allowedMentions: { parse: [] } };
+  };
   async function updateDrop(code, c, status) {
     if (!c.drop) return;
     try {
@@ -152,6 +162,7 @@ module.exports = x => {
     async codedrop(o) {
       const channel = await client.channels.fetch(o.getChannel('channel').id);
       const code = makeCode(o, 1, o.getInteger('hours') ?? 24);
+      saved.codes[code].giveaway = true; // set before posting, so the role rule applies at once
       const message = await channel.send(dropMessage(code, saved.codes[code]));
       saved.codes[code].drop = { channel: channel.id, message: message.id };
       save();
@@ -178,6 +189,7 @@ module.exports = x => {
     const code = i.options.getString('code').trim().toUpperCase();
     const c = saved.codes[code], id = i.user.id;
     const fail = !c ? 'Invalid code.' : c.until < Date.now() ? 'This code has expired.'
+      : (c.giveaway || c.drop) && isBlocked(i.member) ? `You are not eligible for this giveaway because you have the <@&${BLOCKED_ROLE}> role.`
       : c.used.includes(id) ? 'You have already used this code.' : c.used.length >= c.max ? 'This code is fully used.'
       : busy.has(id) ? 'Your previous request is still running.' : null;
     if (fail) return i.editReply({ embeds: [card('Redeem Failed', fail, COLOR.error)] });
@@ -190,8 +202,8 @@ module.exports = x => {
       await step('▰▱▱ Preparing your account...');
       if (!userId) { account = await createAccount(api); userId = saved.accounts[id] = account.id; save(); }
       await step('▰▰▱ Deploying your server. This can take a few minutes...');
-      const host = `nova-${id.slice(-6)}-${randomBytes(2).toString('hex')}`;
-      const r = await deploy(c.template, { userId, name: host, hostname: host,
+      const host = c.giveaway || c.drop ? 'Novanodes-giveaway-winner' : `nova-${id.slice(-6)}-${randomBytes(2).toString('hex')}`;
+      const r = await deploy(c.template, { userId, name: host, hostname: host.toLowerCase(),
         cores: c.cores ?? undefined, memory: c.ram ?? undefined, disk_size: c.disk ?? undefined, duration_days: c.days ?? undefined });
       const { note, extra } = await sendDetails(i.user, r, account);
       await i.editReply({ embeds: [card('✅ VPS Ready', `▰▰▰ ${note}`, COLOR.ok), ...extra] });
