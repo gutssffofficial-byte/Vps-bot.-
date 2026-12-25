@@ -35,6 +35,11 @@ const policy = () => {
 };
 const describeLimits = () => `CPU ${CPU_LIMIT ? `> ${CPU_LIMIT}%` : 'off'} or RAM ${RAM_LIMIT ? `> ${RAM_LIMIT}%` : 'off'} for ${LIMIT_MINUTES} min`;
 
+// ADMIN_IDS are master admins (everything). VPS admins can only give VPS.
+saved.vpsAdmins ||= [];
+const VPS_ADMIN_COMMANDS = ['newuser', 'create', 'templates'];
+const canUse = (id, sub) => admins.has(id) || (saved.vpsAdmins.includes(id) && VPS_ADMIN_COMMANDS.includes(sub));
+
 async function api(path, { method = 'GET', body, timeout = 30_000 } = {}) {
   const res = await fetch(BASE + path, {
     method,
@@ -443,6 +448,10 @@ command
 const userCommands = [
   new SlashCommandBuilder().setName('redeem').setDescription('Redeem a VPS code')
     .addStringOption(opt('code', 'Your code')),
+  new SlashCommandBuilder().setName('admin').setDescription('Manage VPS admins (master admin only)')
+    .addSubcommand(s => s.setName('add').setDescription('Add a VPS admin').addUserOption(member))
+    .addSubcommand(s => s.setName('remove').setDescription('Remove a VPS admin').addUserOption(member))
+    .addSubcommand(s => s.setName('list').setDescription('Show the admin team')),
   new SlashCommandBuilder().setName('invites').setDescription('Your live invite progress'),
 ];
 
@@ -459,8 +468,8 @@ async function cached(path) {
 }
 
 async function autocomplete(i) {
-  if (!admins.has(i.user.id)) return i.respond([]);
   const { name, value } = i.options.getFocused(true);
+  if (!admins.has(i.user.id) && !(name === 'template' && saved.vpsAdmins.includes(i.user.id))) return i.respond([]);
   const items = name === 'template'
     ? (await cached('/admin/templates')).templates.map(t => (
         { value: t.id, name: `${t.name} | ${t.node_name} | ${t.available_ips} free IPs` }))
@@ -565,12 +574,29 @@ client.once(Events.ClientReady, async () => {
   rewards.start();
 });
 
+async function adminCommand(i) {
+  const reply = (title, text, color, flags) => i.reply({ embeds: [card(title, text, color)], flags, allowedMentions: { parse: [] } });
+  const fail = text => reply('Request Failed', text, COLOR.error, MessageFlags.Ephemeral);
+  if (!admins.has(i.user.id)) return fail('Only the master admin can manage admins.');
+  const sub = i.options.getSubcommand();
+  if (sub !== 'list') {
+    const u = i.options.getUser('member');
+    if (u.bot || admins.has(u.id)) return fail('Choose a normal member who is not a master admin.');
+    const before = saved.vpsAdmins;
+    saved.vpsAdmins = sub === 'add' ? [...new Set([...before, u.id])] : before.filter(id => id !== u.id);
+    if (!save()) { saved.vpsAdmins = before; return fail('limits.json is not writable, nothing changed.'); }
+  }
+  const list = ids => ids.map(id => `<@${id}>`).join(', ') || 'none';
+  return reply('Admin Team', `**Master admin:** ${list([...admins])}\n**VPS admins** (can only give VPS): ${list(saved.vpsAdmins)}`, COLOR.ok);
+}
+
 client.on(Events.InteractionCreate, async i => {
   if (i.isAutocomplete() && i.commandName === 'vps') return autocomplete(i).catch(console.error);
   if (i.isChatInputCommand() && ['redeem', 'invites'].includes(i.commandName)) return rewards.user(i).catch(console.error);
+  if (i.isChatInputCommand() && i.commandName === 'admin') return adminCommand(i).catch(console.error);
   if (!i.isChatInputCommand() || i.commandName !== 'vps') return;
   const flags = MessageFlags.Ephemeral;
-  if (!admins.has(i.user.id)) {
+  if (!canUse(i.user.id, i.options.getSubcommand())) {
     return i.reply({ embeds: [card('Access Denied', 'You are not authorized to use this command.', COLOR.error)], flags });
   }
   const sub = i.options.getSubcommand();
