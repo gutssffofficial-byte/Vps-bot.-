@@ -7,6 +7,15 @@ module.exports = x => {
   saved.joined ||= [];
   const MIN_AGE = 7 * 86_400_000; // newer Discord accounts do not count
   const busy = new Set();
+  // cap on invite DMs per hour, so a join raid cannot get the bot flagged
+  const DM_CAP = Number(x.env.INVITE_DM_PER_HOUR ?? 20);
+  let dmTimes = [];
+  async function inviteDM(user, embed) {
+    dmTimes = dmTimes.filter(t => Date.now() - t < 3_600_000);
+    if (dmTimes.length >= DM_CAP) return;
+    dmTimes.push(Date.now());
+    await user.send({ embeds: [embed] }).catch(e => console.error('Invite DM:', e.message));
+  }
   let uses = new Map(), guild;
 
   const publish = async embed => {
@@ -66,7 +75,7 @@ module.exports = x => {
         `Great job, ${inviter}!\n${name} just joined using your invite link!` +
         (doubled ? '\nBecause the **2X Event** is active, this invite was **DOUBLED**! 🚀' : ''), COLOR.ok).addFields(progress(by));
     }
-    await inviter.send({ embeds: [embed] }).catch(() => {});
+    await inviteDM(inviter, embed);
     await publish(embed);
   }
 
@@ -99,6 +108,32 @@ module.exports = x => {
     }
   }
 
+  function makeCode(o, max, hours) {
+    if (max < 1 || hours < 1) throw new Error('Uses and hours must be at least 1.');
+    const code = `NOVA-${randomBytes(4).toString('hex').toUpperCase()}`;
+    saved.codes[code] = {
+      name: o.getString('name'), template: o.getInteger('template'), max, until: Date.now() + hours * 3_600_000, used: [],
+      cores: o.getInteger('cores'), ram: o.getInteger('ram'), disk: o.getInteger('disk'), days: o.getInteger('days'),
+    };
+    if (!save()) throw new Error('limits.json is not writable, the code could not be saved.');
+    return code;
+  }
+
+  // large channel message; the "#" lines show as big headings in Discord
+  const dropMessage = (code, c, status) => ({
+    content: `# 🎁 ${BRAND} CODE DROP 🎁\n## ${c.name} VPS\n` + (status
+      ? `# ~~${code}~~\n${status}`
+      : `# \`${code}\`\n## ⚡ First one to use /redeem wins!\nExpires <t:${Math.floor(c.until / 1000)}:R>`),
+    allowedMentions: { parse: [] },
+  });
+  async function updateDrop(code, c, status) {
+    if (!c.drop) return;
+    try {
+      const channel = await client.channels.fetch(c.drop.channel);
+      await (await channel.messages.fetch(c.drop.message)).edit(dropMessage(code, c, status));
+    } catch (e) { console.error('Code drop:', e.message); }
+  }
+
   const admin = {
     async happyhour(o) {
       const hours = o.getInteger('hours');
@@ -110,15 +145,17 @@ module.exports = x => {
       return text;
     },
     async createcode(o) {
-      const code = `NOVA-${randomBytes(4).toString('hex').toUpperCase()}`;
-      const uses = o.getInteger('uses'), hours = o.getInteger('hours');
-      if (uses < 1 || hours < 1) throw new Error('Uses and hours must be at least 1.');
-      saved.codes[code] = {
-        name: o.getString('name'), template: o.getInteger('template'), max: uses, until: Date.now() + hours * 3_600_000, used: [],
-        cores: o.getInteger('cores'), ram: o.getInteger('ram'), disk: o.getInteger('disk'), days: o.getInteger('days'),
-      };
-      if (!save()) throw new Error('limits.json is not writable, the code could not be saved.');
-      return `Code: \`${code}\`\nPlan: **${saved.codes[code].name}** · ${uses} uses · expires <t:${Math.floor(saved.codes[code].until / 1000)}:R>\nUsers redeem it with \`/redeem\`.`;
+      const code = makeCode(o, o.getInteger('uses'), o.getInteger('hours'));
+      const c = saved.codes[code];
+      return `Code: \`${code}\`\nPlan: **${c.name}** · ${c.max} uses · expires <t:${Math.floor(c.until / 1000)}:R>\nUsers redeem it with \`/redeem\`.`;
+    },
+    async codedrop(o) {
+      const channel = await client.channels.fetch(o.getChannel('channel').id);
+      const code = makeCode(o, 1, o.getInteger('hours') ?? 24);
+      const message = await channel.send(dropMessage(code, saved.codes[code]));
+      saved.codes[code].drop = { channel: channel.id, message: message.id };
+      save();
+      return `One-time code dropped in <#${channel.id}>.`;
     },
     async deletecode(o) {
       const code = o.getString('code').trim().toUpperCase();
@@ -146,6 +183,7 @@ module.exports = x => {
     if (fail) return i.editReply({ embeds: [card('Redeem Failed', fail, COLOR.error)] });
     busy.add(id); c.used.push(id); save(); // reserve before any waiting
     const step = text => i.editReply({ embeds: [card('⏳ Creating your VPS', text)] });
+    await updateDrop(code, c, `## ⏳ Being claimed by ${i.user}...`);
     let account;
     try {
       let userId = saved.accounts[id];
@@ -157,9 +195,11 @@ module.exports = x => {
         cores: c.cores ?? undefined, memory: c.ram ?? undefined, disk_size: c.disk ?? undefined, duration_days: c.days ?? undefined });
       const { note, extra } = await sendDetails(i.user, r, account);
       await i.editReply({ embeds: [card('✅ VPS Ready', `▰▰▰ ${note}`, COLOR.ok), ...extra] });
+      await updateDrop(code, c, `## ✅ This code has been redeemed by ${i.user} (**${i.user.username}**)`);
       await publish(card('🎁 Code Redeemed', `${i.user} received a **${c.name}** VPS. ${c.max - c.used.length} uses left.`, COLOR.ok));
     } catch (e) {
       c.used = c.used.filter(u => u !== id); save();
+      await updateDrop(code, c);
       console.error('Redeem:', e.message);
       const login = account ? `\nYour panel login: ${account.email} / ||${account.password}||` : '';
       await i.editReply({ embeds: [card('Redeem Failed', `Your server could not be created. Please contact staff.${login}`, COLOR.error)] });
