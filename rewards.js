@@ -1,0 +1,176 @@
+// Invites, happy hour, redeem codes, activity channel and live node status
+const { randomBytes } = require('node:crypto');
+
+module.exports = x => {
+  const { client, saved, save, api, deploy, sendDetails, createAccount, card, COLOR, BRAND } = x;
+  for (const k of ['invites', 'codes', 'accounts']) saved[k] ||= {};
+  saved.joined ||= [];
+  const MIN_AGE = 7 * 86_400_000; // newer Discord accounts do not count
+  const busy = new Set();
+  let uses = new Map(), guild;
+
+  const publish = async embed => {
+    if (!saved.activity) return;
+    try { await (await client.channels.fetch(saved.activity)).send({ embeds: [embed] }); }
+    catch (e) { console.error('Activity channel:', e.message); }
+  };
+  const happy = () => saved.happy && saved.happy.until > Date.now() ? saved.happy : null;
+  const bar = (n, max) => '▰'.repeat(Math.round(10 * Math.min(n, max) / (max || 1))).padEnd(10, '▱');
+  const stats = id => saved.invites[id] ||= { real: 0, bonus: 0 };
+
+  function progress(id) {
+    const s = stats(id), h = happy();
+    const fields = [];
+    if (h) {
+      const done = h.done[id] || 0;
+      fields.push({ name: '⚡ Your 2X Multiplier Progress', value: `• Doubled Invites: \`${done} / ${h.cap}\`\n` +
+        `• 2X Bonus Invites Left: \`${h.cap - done}\` until your cap\n${bar(done, h.cap)}` });
+    }
+    fields.push({ name: '🎁 Your Total Reward Stats', value: `• Real Invites: \`${s.real}\`\n• 2X Bonus Invites: \`+${s.bonus}\`\n• **Total Valid Invites:** \`${s.real + s.bonus}\`` },
+      { name: '🎯 Server Event Goal', value: h ? `• Current Status: \`Active\` (ends <t:${Math.floor(h.until / 1000)}:R>)` : '• Current Status: `No event`' });
+    return fields;
+  }
+  const rewardCard = (title, text, color, footer = `${BRAND} Rewards • Keep inviting to earn free hosting!`) =>
+    card(title, text, color).setFooter({ text: footer });
+
+  async function snapshot() {
+    uses = new Map((await guild.invites.fetch()).map(i => [i.code, { n: i.uses, by: i.inviterId }]));
+  }
+
+  async function onJoin(member) {
+    if (member.guild.id !== x.env.GUILD_ID || member.user.bot) return;
+    const before = uses;
+    await snapshot();
+    const hit = [...uses].find(([code, v]) => v.n > (before.get(code)?.n || 0));
+    const by = hit?.[1].by;
+    const rejoin = saved.joined.includes(member.id);
+    if (!rejoin) saved.joined.push(member.id);
+    save();
+    if (!by || by === member.id) return;
+    const inviter = await client.users.fetch(by);
+    if (inviter.bot) return;
+    const name = `**${member.user.username}**`;
+    let embed;
+    if (rejoin) {
+      embed = rewardCard('ℹ️ Invite Notice: Re-join Detected', `Hello ${inviter},\n\n${name} joined using your invite link, but previously joined this server.\n\n` +
+        '**Re-joins do not qualify for referral rewards or 2X bonus multipliers.**', COLOR.warn, `${BRAND} Anti-Abuse Security Guard`);
+    } else if (Date.now() - member.user.createdTimestamp < MIN_AGE) {
+      embed = rewardCard('ℹ️ Invite Not Counted', `${name} joined with your link, but the account is less than 7 days old.`, COLOR.warn, `${BRAND} Anti-Abuse Security Guard`);
+    } else {
+      const s = stats(by), h = happy();
+      s.real++;
+      const doubled = h && (h.done[by] || 0) < h.cap;
+      if (doubled) { s.bonus++; h.done[by] = (h.done[by] || 0) + 1; }
+      save();
+      embed = rewardCard(doubled ? '🎉 2X Multiplier Bonus Activated!' : '📨 New Invite!',
+        `Great job, ${inviter}!\n${name} just joined using your invite link!` +
+        (doubled ? '\nBecause the **2X Event** is active, this invite was **DOUBLED**! 🚀' : ''), COLOR.ok).addFields(progress(by));
+    }
+    await inviter.send({ embeds: [embed] }).catch(() => {});
+    await publish(embed);
+  }
+
+  async function updateStatus() {
+    if (!saved.status) return;
+    try {
+      const { nodes } = await api('/nodes/health');
+      const channel = await client.channels.fetch(saved.status.channel);
+      const embed = card('🌐 Live Node Status', nodes.map(n => `${n.status === 'online' ? '🟢' : '🔴'} **${n.name}** · ${n.status}`).join('\n') +
+        `\n\nUpdated <t:${Math.floor(Date.now() / 1000)}:R>`);
+      const old = saved.status.message && await channel.messages.fetch(saved.status.message).catch(() => null);
+      if (old) await old.edit({ embeds: [embed] });
+      else { saved.status.message = (await channel.send({ embeds: [embed] })).id; save(); }
+    } catch (e) { console.error('Live status:', e.message); }
+  }
+
+  async function start() {
+    const tick = async () => { await updateStatus(); setTimeout(tick, 60_000); };
+    tick();
+    try {
+      guild = await client.guilds.fetch(x.env.GUILD_ID);
+      const members = await guild.members.fetch();
+      saved.joined = [...new Set([...saved.joined, ...members.keys()])];
+      save();
+      await snapshot();
+      client.on('guildMemberAdd', m => onJoin(m).catch(e => console.error('Invite:', e.message)));
+      client.on('inviteCreate', () => snapshot().catch(() => {}));
+    } catch (e) {
+      console.error('Invite tracking is OFF (enable Server Members Intent and give Manage Server):', e.message);
+    }
+  }
+
+  const admin = {
+    async happyhour(o) {
+      const hours = o.getInteger('hours');
+      if (hours <= 0) { delete saved.happy; save(); return 'Happy hour ended.'; }
+      saved.happy = { until: Date.now() + hours * 3_600_000, cap: o.getInteger('cap') ?? 10, done: {} };
+      save();
+      const text = `Every invite counts **2X** until <t:${Math.floor(saved.happy.until / 1000)}:f> (up to ${saved.happy.cap} doubled invites per user).`;
+      await publish(rewardCard('🎉 Happy Hour is Live!', text, COLOR.ok));
+      return text;
+    },
+    async createcode(o) {
+      const code = `NOVA-${randomBytes(4).toString('hex').toUpperCase()}`;
+      const uses = o.getInteger('uses'), hours = o.getInteger('hours');
+      if (uses < 1 || hours < 1) throw new Error('Uses and hours must be at least 1.');
+      saved.codes[code] = {
+        name: o.getString('name'), template: o.getInteger('template'), max: uses, until: Date.now() + hours * 3_600_000, used: [],
+        cores: o.getInteger('cores'), ram: o.getInteger('ram'), disk: o.getInteger('disk'), days: o.getInteger('days'),
+      };
+      if (!save()) throw new Error('limits.json is not writable, the code could not be saved.');
+      return `Code: \`${code}\`\nPlan: **${saved.codes[code].name}** · ${uses} uses · expires <t:${Math.floor(saved.codes[code].until / 1000)}:R>\nUsers redeem it with \`/redeem\`.`;
+    },
+    async deletecode(o) {
+      const code = o.getString('code').trim().toUpperCase();
+      if (!saved.codes[code]) throw new Error('Code not found.');
+      delete saved.codes[code]; save();
+      return `Code \`${code}\` deleted.`;
+    },
+    async setchannel(o) {
+      saved.activity = o.getChannel('channel').id; save();
+      return `Public activity will be posted in <#${saved.activity}>.`;
+    },
+    async livestatus(o) {
+      saved.status = { channel: o.getChannel('channel').id }; save();
+      await updateStatus();
+      return `Live node status is shown in <#${saved.status.channel}> and updates every minute.`;
+    },
+  };
+
+  async function redeem(i) {
+    const code = i.options.getString('code').trim().toUpperCase();
+    const c = saved.codes[code], id = i.user.id;
+    const fail = !c ? 'Invalid code.' : c.until < Date.now() ? 'This code has expired.'
+      : c.used.includes(id) ? 'You have already used this code.' : c.used.length >= c.max ? 'This code is fully used.'
+      : busy.has(id) ? 'Your previous request is still running.' : null;
+    if (fail) return i.editReply({ embeds: [card('Redeem Failed', fail, COLOR.error)] });
+    busy.add(id); c.used.push(id); save(); // reserve before any waiting
+    const step = text => i.editReply({ embeds: [card('⏳ Creating your VPS', text)] });
+    let account;
+    try {
+      let userId = saved.accounts[id];
+      await step('▰▱▱ Preparing your account...');
+      if (!userId) { account = await createAccount(api); userId = saved.accounts[id] = account.id; save(); }
+      await step('▰▰▱ Deploying your server. This can take a few minutes...');
+      const host = `nova-${id.slice(-6)}-${randomBytes(2).toString('hex')}`;
+      const r = await deploy(c.template, { userId, name: host, hostname: host,
+        cores: c.cores ?? undefined, memory: c.ram ?? undefined, disk_size: c.disk ?? undefined, duration_days: c.days ?? undefined });
+      const { note, extra } = await sendDetails(i.user, r, account);
+      await i.editReply({ embeds: [card('✅ VPS Ready', `▰▰▰ ${note}`, COLOR.ok), ...extra] });
+      await publish(card('🎁 Code Redeemed', `${i.user} received a **${c.name}** VPS. ${c.max - c.used.length} uses left.`, COLOR.ok));
+    } catch (e) {
+      c.used = c.used.filter(u => u !== id); save();
+      console.error('Redeem:', e.message);
+      const login = account ? `\nYour panel login: ${account.email} / ||${account.password}||` : '';
+      await i.editReply({ embeds: [card('Redeem Failed', `Your server could not be created. Please contact staff.${login}`, COLOR.error)] });
+    } finally { busy.delete(id); }
+  }
+
+  async function user(i) {
+    await i.deferReply({ flags: 64 }); // private: may contain login details
+    if (i.commandName === 'redeem') return redeem(i);
+    return i.editReply({ embeds: [rewardCard('📊 Your Invite Progress', `${i.user}, here is your live progress.`).addFields(progress(i.user.id))] });
+  }
+
+  return { admin, user, start, publish };
+};
