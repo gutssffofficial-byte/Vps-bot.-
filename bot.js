@@ -1,5 +1,5 @@
 // VPS Manager Bot for Atyro panel (discord.js v14, Node 20.6+)
-const { Client, Events, GatewayIntentBits, SlashCommandBuilder, EmbedBuilder, MessageFlags, Routes } = require('discord.js');
+const { Client, Events, GatewayIntentBits, SlashCommandBuilder, EmbedBuilder, MessageFlags, Routes, IntentsBitField } = require('discord.js');
 const { randomBytes } = require('node:crypto');
 const createAccount = require('./accounts');
 const fs = require('node:fs');
@@ -12,7 +12,7 @@ for (const k of ['DISCORD_TOKEN', 'GUILD_ID', 'ADMIN_IDS', 'PANEL_URL', 'ATYRO_A
 }
 const admins = new Set(env.ADMIN_IDS.split(',').map(s => s.trim()));
 const BASE = env.PANEL_URL.replace(/\/+$/, '') + '/api';
-const BRAND = env.BRAND_NAME || 'VPS Hosting';
+const BRAND = env.BRAND_NAME || 'NovaNodes';
 const COLOR = { info: 0x5865f2, ok: 0x57f287, warn: 0xfee75c, error: 0xed4245 };
 
 // limits set with /vps limits are kept in limits.json
@@ -146,8 +146,7 @@ async function provision(o, userId, account) {
       `To retry, run /vps create with email: ${account.email}`);
   }
   const { note, extra } = await sendDetails(o.getUser('member'), r, account);
-  const created = account ? `\nNew panel account: \`${account.email}\`` : '';
-  return { text: `**${r.name}** (#${r.id}, VMID ${r.vmid}) is now online.${created}\n${note}`, extra };
+  return { text: `**${r.name}** (#${r.id}, VMID ${r.vmid}) is now online.\n${note}`, extra };
 }
 
 const TITLES = {
@@ -417,6 +416,30 @@ const command = new SlashCommandBuilder()
     .addIntegerOption(opt('confirm_vmid', 'Type the VMID to confirm')));
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds], allowedMentions: { parse: [] } });
+const rewards = require('./rewards')({ client, saved, save, api, deploy, sendDetails, createAccount, card, COLOR, BRAND, env });
+Object.assign(handlers, rewards.admin);
+Object.assign(TITLES, { happyhour: 'Happy Hour', createcode: 'Redeem Code Created', deletecode: 'Redeem Code Deleted',
+  setchannel: 'Activity Channel', livestatus: 'Live Status' });
+command
+  .addSubcommand(s => s.setName('happyhour').setDescription('Start a 2X invite event')
+    .addIntegerOption(opt('hours', 'Duration in hours, 0 = end'))
+    .addIntegerOption(opt('cap', 'Max doubled invites per user (default 10)', false)))
+  .addSubcommand(s => sizeOptions(s.setName('createcode').setDescription('Create a VPS redeem code')
+    .addStringOption(opt('name', 'Plan name'))
+    .addIntegerOption(pick('template', 'Template'))
+    .addIntegerOption(opt('uses', 'How many users can redeem it'))
+    .addIntegerOption(opt('hours', 'Code expires after this many hours'))))
+  .addSubcommand(s => s.setName('deletecode').setDescription('Delete a redeem code')
+    .addStringOption(opt('code', 'Code')))
+  .addSubcommand(s => s.setName('setchannel').setDescription('Channel for public activity')
+    .addChannelOption(opt('channel', 'Channel')))
+  .addSubcommand(s => s.setName('livestatus').setDescription('Post a live node status board')
+    .addChannelOption(opt('channel', 'Channel')));
+const userCommands = [
+  new SlashCommandBuilder().setName('redeem').setDescription('Redeem a VPS code')
+    .addStringOption(opt('code', 'Your code')),
+  new SlashCommandBuilder().setName('invites').setDescription('Your live invite progress'),
+];
 
 // --- Dropdown options ---
 const cache = new Map();
@@ -448,7 +471,7 @@ const seen = new Map(); // server id -> latest reading and timers
 let lastRun = 0, lastError = '';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const due = (since, minutes) => since && Date.now() - since >= minutes * 60_000;
-const notifyAdmins = embed => Promise.all([...admins].map(id => client.users.send(id, { embeds: [embed] }).catch(() => {})));
+const notifyAdmins = embed => rewards.publish(embed) && Promise.all([...admins].map(id => client.users.send(id, { embeds: [embed] }).catch(() => {})));
 
 // DM every member of a role, one per second
 async function dmRole(roleId, embed) {
@@ -531,32 +554,44 @@ async function monitor() {
 }
 
 client.once(Events.ClientReady, async () => {
-  await client.application.commands.set([command.toJSON()], env.GUILD_ID);
+  await client.application.commands.set([command, ...userCommands].map(c => c.toJSON()), env.GUILD_ID);
   console.log(`Online: ${client.user.tag}`);
   monitor();
+  rewards.start();
 });
 
 client.on(Events.InteractionCreate, async i => {
   if (i.isAutocomplete() && i.commandName === 'vps') return autocomplete(i).catch(console.error);
+  if (i.isChatInputCommand() && ['redeem', 'invites'].includes(i.commandName)) return rewards.user(i).catch(console.error);
   if (!i.isChatInputCommand() || i.commandName !== 'vps') return;
   const flags = MessageFlags.Ephemeral;
   if (!admins.has(i.user.id)) {
     return i.reply({ embeds: [card('Access Denied', 'You are not authorized to use this command.', COLOR.error)], flags });
   }
-  await i.deferReply({ flags });
   const sub = i.options.getSubcommand();
+  await i.deferReply(sub === 'createcode' ? { flags } : {});
   console.log(new Date().toISOString(), i.user.tag, sub, i.options.getInteger('id') ?? '');
   try {
     const out = await handlers[sub](i.options);
     const { text, extra = [] } = typeof out === 'string' ? { text: out } : out;
     const color = ['suspend', 'delete'].includes(sub) ? COLOR.warn : COLOR.ok;
-    await i.editReply({ embeds: [card(TITLES[sub], text, color), ...extra] });
+    await i.editReply({ embeds: [card(TITLES[sub], text, color)] });
+    if (extra.length) await i.followUp({ embeds: extra, flags });
   } catch (e) {
     const msg = e.name === 'TimeoutError'
       ? 'The panel did not respond in time. Check /vps list before trying again.' : e.message;
-    await i.editReply({ embeds: [card('Request Failed', msg, COLOR.error)] });
+    await i.deleteReply().catch(() => {});
+    await i.followUp({ embeds: [card('Request Failed', msg, COLOR.error)], flags });
   }
 });
 
 process.on('unhandledRejection', console.error);
-client.login(env.DISCORD_TOKEN);
+// add the member and invite intents only if they are enabled, so the bot never fails to start
+(async () => {
+  const app = await fetch('https://discord.com/api/v10/applications/@me', { headers: { Authorization: `Bot ${env.DISCORD_TOKEN}` } })
+    .then(r => r.json()).catch(() => ({}));
+  if (app.flags & ((1 << 14) | (1 << 15))) {
+    client.options.intents = new IntentsBitField([GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildInvites]);
+  }
+  await client.login(env.DISCORD_TOKEN);
+})();
