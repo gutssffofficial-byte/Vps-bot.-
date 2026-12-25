@@ -418,7 +418,7 @@ const command = new SlashCommandBuilder()
 const client = new Client({ intents: [GatewayIntentBits.Guilds], allowedMentions: { parse: [] } });
 const rewards = require('./rewards')({ client, saved, save, api, deploy, sendDetails, createAccount, card, COLOR, BRAND, env });
 Object.assign(handlers, rewards.admin);
-Object.assign(TITLES, { happyhour: 'Happy Hour', createcode: 'Redeem Code Created', deletecode: 'Redeem Code Deleted',
+Object.assign(TITLES, { happyhour: 'Happy Hour', createcode: 'Redeem Code Created', codedrop: 'Code Drop', deletecode: 'Redeem Code Deleted',
   setchannel: 'Activity Channel', livestatus: 'Live Status' });
 command
   .addSubcommand(s => s.setName('happyhour').setDescription('Start a 2X invite event')
@@ -429,6 +429,11 @@ command
     .addIntegerOption(pick('template', 'Template'))
     .addIntegerOption(opt('uses', 'How many users can redeem it'))
     .addIntegerOption(opt('hours', 'Code expires after this many hours'))))
+  .addSubcommand(s => sizeOptions(s.setName('codedrop').setDescription('Drop a one-time VPS code in a channel')
+    .addChannelOption(opt('channel', 'Where to drop it'))
+    .addStringOption(opt('name', 'Plan name'))
+    .addIntegerOption(pick('template', 'Template')))
+    .addIntegerOption(opt('hours', 'Expires after this many hours (default 24)', false)))
   .addSubcommand(s => s.setName('deletecode').setDescription('Delete a redeem code')
     .addStringOption(opt('code', 'Code')))
   .addSubcommand(s => s.setName('setchannel').setDescription('Channel for public activity')
