@@ -5,10 +5,10 @@ const { randomBytes } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const TITLE = '🦖 Pterodactyl Installer';
+const TITLE = '🔷 Pterodactyl Installer';
 const STEPS = ['Connecting to your server', 'Docker engine', 'Web server and database', 'Pterodactyl panel', 'Wings daemon', 'Node configuration'];
 const progress = n => `${'▰'.repeat(n)}${'▱'.repeat(STEPS.length - n)}  **${Math.round((n / STEPS.length) * 100)}%**\n\n` +
-  STEPS.map((s, k) => `${k < n ? '✅' : k === n ? '⏳' : '▫️'} ${s}`).join('\n');
+  STEPS.map((s, k) => (k < n ? `🟢 ${s}` : k === n ? `🟡 **${s}**` : `⚪ ${s}`)).join('\n');
 
 module.exports = ({ api, card, COLOR, installing, publish }) => {
   const env = process.env;
@@ -19,10 +19,10 @@ module.exports = ({ api, card, COLOR, installing, publish }) => {
   const intro = i => i.reply({
     flags: 64,
     embeds: [card(TITLE, 'Set up your own game server panel in one go.', COLOR.info).addFields(
-      { name: '📦 What you get', value: '• Pterodactyl Panel\n• Wings daemon and node\n• Game ports 25565–25575' },
-      { name: '📋 Requirements', value: '• Ubuntu 24.04 VPS\n• Root password\n• About 10 minutes', inline: true },
-      { name: '🌐 Address', value: autoDomain ? 'Free domain with HTTPS, created automatically' : 'Your VPS IP (HTTP)', inline: true })],
-    components: [row(new ButtonBuilder().setCustomId('ptero:start').setLabel('Install Now').setEmoji('🚀').setStyle(ButtonStyle.Success))],
+      { name: '🔹 What you get', value: '• Pterodactyl Panel\n• Wings daemon and node\n• Game ports 25565–25575' },
+      { name: '🔹 Requirements', value: '• Ubuntu 24.04 VPS\n• Root password\n• About 10 minutes', inline: true },
+      { name: '🔹 Address', value: autoDomain ? 'Free domain with HTTPS, created automatically' : 'Your VPS IP (HTTP)', inline: true })],
+    components: [row(new ButtonBuilder().setCustomId('ptero:start').setLabel('Install Now').setEmoji('🔷').setStyle(ButtonStyle.Success))],
   });
 
   function form(i) {
@@ -96,7 +96,7 @@ module.exports = ({ api, card, COLOR, installing, publish }) => {
     const ip = i.fields.getTextInputValue('ip').trim().split('/')[0];
     const password = i.fields.getTextInputValue('password');
     const show = (text, color = COLOR.info) => i.editReply({ embeds: [card(TITLE, text, color)] }).catch(() => {});
-    const fail = text => show(`❌ **Installation failed**\n\n${text}\n\nIf you need help, please contact staff.`, COLOR.error);
+    const fail = text => show(`🔴 **Installation failed**\n\n${text}\n\nIf you need help, please contact staff.`, COLOR.error);
     if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(ip)) return fail('Please enter a valid IPv4 address.');
     const server = await findServer(ip);
     if (!server) return fail('This IP does not belong to one of our servers.');
@@ -121,16 +121,22 @@ module.exports = ({ api, card, COLOR, installing, publish }) => {
       if (r.code !== 0) { console.error('Ptero install:', ip, r.code, r.err); return await fail(reason(r)); }
 
       const url = domain ? `https://${domain.panel}` : `http://${ip}`;
-      const done = card(TITLE, '✅ **Installation complete.** Your panel and node are ready.', COLOR.ok).addFields(
-        { name: '🌐 Panel', value: url },
-        { name: '👤 Email', value: `\`${email}\``, inline: true },
-        { name: '🔑 Password', value: `||\`${pass}\`||`, inline: true },
-        { name: '🖥️ Node', value: domain ? domain.node : ip },
-        { name: '🎮 Game ports', value: domain ? '25565–25575 (players need port forwarding or playit.gg without a public IP)' : '25565–25575' },
-        { name: '🔒 Next step', value: 'Log in and change your password.' });
+      const done = card(TITLE, '**Installation complete.** Your panel and node are ready.', COLOR.ok).addFields(
+        { name: '🔹 Panel', value: url },
+        { name: '🔹 Email', value: `\`${email}\``, inline: true },
+        { name: '🔹 Password', value: `||\`${pass}\`||`, inline: true },
+        { name: '🔹 Node', value: domain ? domain.node : ip },
+        { name: '🔹 Game ports', value: domain ? '25565–25575 (players need port forwarding or playit.gg without a public IP)' : '25565–25575' },
+        { name: '🔹 Next step', value: 'Log in and change your password.' });
       const message = { embeds: [done], components: [row(new ButtonBuilder().setLabel('Open Panel').setStyle(ButtonStyle.Link).setURL(url))] };
-      await i.editReply(message).catch(() => i.user.send(message));
-      await publish(card('🦖 Pterodactyl Installed', `${i.user} set up Pterodactyl on server #${server.id}.`, COLOR.ok));
+      try {
+        await i.user.send(message);
+        await show('🟢 **Installation complete.**\n\nYour login details have been sent to you by direct message.', COLOR.ok);
+      } catch {
+        done.addFields({ name: 'Delivery', value: 'We could not send you a direct message. Save these details now.' });
+        await i.editReply(message).catch(() => {});
+      }
+      await publish(card('🔷 Pterodactyl Installed', `${i.user} set up Pterodactyl on server #${server.id}.`, COLOR.ok));
     } catch (e) {
       console.error('Ptero:', e.message);
       await fail(e.message.startsWith('Cloudflare') ? 'The domain could not be created. Staff need to check the Cloudflare settings.' : 'Something went wrong.');
