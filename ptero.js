@@ -76,15 +76,29 @@ module.exports = ({ api, card, COLOR, installing, publish }) => {
     : r.code === 4 ? 'Pterodactyl is already installed on this server.'
     : r.out.match(/ERROR (.+)/)?.[1] || 'The installer stopped unexpectedly.';
 
+  // finds which of our servers has this IP: dashboard first, then each server's config
+  async function findServer(ip) {
+    // a whole value ("ip": "10.0.0.5/24") or Proxmox style ip=10.0.0.5/24, never a gateway
+    const match = new RegExp(`(?:\\bip=|"(?!gw|gateway)\\w*":\\s*\\[?")${ip.replace(/\./g, '\\.')}(?![\\d.])`);
+    const { servers } = await api('/dashboard');
+    const found = servers.find(s => match.test(JSON.stringify(s)));
+    if (found) return found;
+    for (const s of servers) {
+      const config = await api(`/servers/${s.id}/config`).catch(() => null);
+      if (config && match.test(JSON.stringify(config))) return s;
+    }
+    console.log('Ptero: IP not found. Sample server data:', JSON.stringify(servers[0]).slice(0, 500));
+    return null;
+  }
+
   async function install(i) {
     await i.deferReply({ flags: 64 });
-    const ip = i.fields.getTextInputValue('ip').trim();
+    const ip = i.fields.getTextInputValue('ip').trim().split('/')[0];
     const password = i.fields.getTextInputValue('password');
     const show = (text, color = COLOR.info) => i.editReply({ embeds: [card(TITLE, text, color)] }).catch(() => {});
     const fail = text => show(`❌ **Installation failed**\n\n${text}\n\nIf you need help, please contact staff.`, COLOR.error);
     if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(ip)) return fail('Please enter a valid IPv4 address.');
-    const match = new RegExp(`"${ip.replace(/\./g, '\\.')}(/\\d+)?"`);
-    const server = (await api('/dashboard')).servers.find(s => match.test(JSON.stringify(s)));
+    const server = await findServer(ip);
     if (!server) return fail('This IP does not belong to one of our servers.');
     if (server.is_suspended) return fail('This server is suspended.');
     if (installing.has(server.id) || installing.size >= 2) return fail('Another installation is running. Please try again in a few minutes.');
