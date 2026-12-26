@@ -94,7 +94,8 @@ async function sendDetails(member, r, account) {
 
 // the bot's own server is never touched by bulk actions or the monitor
 const myIps = Object.values(os.networkInterfaces()).flat().map(n => n.address);
-const protectedServer = s => exempt.has(s.id)
+const installing = new Set(); // servers with a running Pterodactyl install
+const protectedServer = s => exempt.has(s.id) || installing.has(s.id) || (saved.exempt || []).includes(s.id)
   || [s.name, s.hostname].some(n => n && n.toLowerCase() === os.hostname().toLowerCase())
   || [s.ip, s.ip_address].some(ip => ip && myIps.includes(String(ip).split('/')[0]));
 
@@ -155,7 +156,7 @@ async function provision(o, userId, account) {
 }
 
 const TITLES = {
-  announce: 'Announcement Sent', stopall: 'Stop All', stopidle: 'Idle Servers', startall: 'Start All',
+  announce: 'Announcement Sent', exempt: 'Exempt List', stopall: 'Stop All', stopidle: 'Idle Servers', startall: 'Start All',
   suspendall: 'Maintenance Suspend', unsuspendall: 'Maintenance Restore', limits: 'Resource Limits',
   newuser: 'Account and Server Created',
   list: 'Server List', usage: 'Resource Monitor', templates: 'Templates', nodes: 'Node Status', create: 'Server Deployed',
@@ -290,6 +291,16 @@ const handlers = {
     return report('Restored', r);
   },
 
+  async exempt(o) {
+    const id = o.getInteger('id');
+    const list = new Set(saved.exempt || []);
+    const on = !list.delete(id);
+    if (on) list.add(id);
+    saved.exempt = [...list];
+    if (!save()) throw new Error('limits.json is not writable.');
+    return `Server #${id} is ${on ? 'now' : 'no longer'} exempt from auto stop and bulk actions.`;
+  },
+
   async templates() {
     const { templates } = await api('/admin/templates');
     return templates.map(t => `**#${t.id} ${t.name}** · ${t.type.toUpperCase()} · ${t.node_name} · ${t.available_ips} free IPs`)
@@ -396,6 +407,8 @@ const command = new SlashCommandBuilder()
     .addBooleanOption(opt('confirm', 'True to run, empty to preview', false))
     .addStringOption(opt('reason', 'Reason', false)))
   .addSubcommand(s => s.setName('unsuspendall').setDescription('Restore servers suspended by suspendall'))
+  .addSubcommand(s => s.setName('exempt').setDescription('Protect a server from auto stop (run again to undo)')
+    .addIntegerOption(pick('id', 'Server')))
   .addSubcommand(s => s.setName('templates').setDescription('List templates'))
   .addSubcommand(s => s.setName('nodes').setDescription('Show node status'))
   .addSubcommand(s => sizeOptions(s.setName('newuser').setDescription('New panel account + server')
@@ -445,6 +458,7 @@ command
     .addChannelOption(opt('channel', 'Channel')))
   .addSubcommand(s => s.setName('livestatus').setDescription('Post a live node status board')
     .addChannelOption(opt('channel', 'Channel')));
+const ptero = require('./ptero')({ api, card, COLOR, installing, publish: rewards.publish });
 const userCommands = [
   new SlashCommandBuilder().setName('redeem').setDescription('Redeem a VPS code')
     .addStringOption(opt('code', 'Your code')),
@@ -568,7 +582,7 @@ async function monitor() {
 }
 
 client.once(Events.ClientReady, async () => {
-  await client.application.commands.set([command, ...userCommands].map(c => c.toJSON()), env.GUILD_ID);
+  await client.application.commands.set([command, ...userCommands, ptero.command].map(c => c.toJSON()), env.GUILD_ID);
   console.log(`Online: ${client.user.tag}`);
   monitor();
   rewards.start();
@@ -591,6 +605,7 @@ async function adminCommand(i) {
 }
 
 client.on(Events.InteractionCreate, async i => {
+  if (await ptero.interaction(i).catch(e => { console.error('Ptero:', e.message); return true; })) return;
   if (i.isAutocomplete() && i.commandName === 'vps') return autocomplete(i).catch(console.error);
   if (i.isChatInputCommand() && ['redeem', 'invites'].includes(i.commandName)) return rewards.user(i).catch(console.error);
   if (i.isChatInputCommand() && i.commandName === 'admin') return adminCommand(i).catch(console.error);
