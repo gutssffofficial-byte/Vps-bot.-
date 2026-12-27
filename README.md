@@ -1,58 +1,79 @@
-# VPS Manager Bot
+VPS Manager Bot
 
-Discord bot for managing VPS servers on an Atyro (ALPM) panel, with automatic resource limits and anti-mining protection.
+Discord bot for managing VPS servers on an Atyro (ALPM) panel, with automatic resource limits, anti-mining protection, giveaways and a Pterodactyl installer.
 
-## Installation (Ubuntu / Debian)
+Installation (Ubuntu / Debian)
 
-```bash
 git clone https://github.com/gutssffofficial-byte/Vps-bot.-.git
 cd Vps-bot.-
 chmod +x install.sh
 sudo ./install.sh
-```
+sudo apt install -y sshpass
 
 The installer asks for the bot token, server ID, admin IDs, panel URL, API key and brand name. Run it again to change any value.
 
-Invite the bot with the `bot` and `applications.commands` scopes. API key scopes: `vps:read`, `vps:write`, `vps:power`, `templates:read`, `templates:deploy`, `nodes:read`, `users:read`.
+Invite the bot with the bot and applications.commands scopes, give it Manage Server, and turn on Server Members Intent. API key scopes: vps:read, vps:write, vps:power, templates:read, templates:deploy, nodes:read, users:read, users:write.
 
-## Commands
+Commands
 
-Only IDs listed in `ADMIN_IDS` can use them.
+IDs listed in ADMIN_IDS can use every command. Admins added with /admin add can only use newuser, create and templates.
 
-| Command | Description |
-|---|---|
-| `/vps list` · `templates` · `nodes` | Overview |
-| `/vps create` | Deploy a server and send login details by DM |
-| `/vps suspend` · `unsuspend` | Manage suspension |
-| `/vps relocate` | Redeploy on another node (data and IP are not transferred) |
-| `/vps delete` | Permanently delete (VMID confirmation required) |
+Command 	Description
+/vps list · usage · templates · nodes 	Overview
+/vps newuser 	New panel account and server, logins sent by DM
+/vps create 	Server for an existing account
+/vps suspend · unsuspend 	Manage suspension
+/vps relocate 	Redeploy on another node (data and IP are not transferred)
+/vps delete 	Permanently delete (VMID confirmation required)
+/vps stopall · stopidle · startall 	Bulk stop and start
+/vps suspendall · unsuspendall 	Maintenance mode
+/vps limits · exempt 	Change limits, protect a server
+/vps announce 	DM all members of a role
+/vps setchannel · livestatus 	Activity log and live node status
+/admin add · remove · list 	Manage VPS admins
 
-## Automatic protection
+Rewards
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `CPU_LIMIT` / `RAM_LIMIT` | 40 | Stop above this percentage (0 = off) |
-| `LIMIT_MINUTES` | 7 | Consecutive minutes before stopping |
-| `MINER_CPU` / `MINER_MINUTES` | 90 / 3 | Suspected mining rule |
-| `LIMIT_ACTION` | stop | `alert` only notifies admins |
-| `EXEMPT_IDS` | empty | Server IDs to skip |
+Command 	Description
+/vps happyhour 	Invites count double
+/vps createcode · deletecode 	Redeem codes
+/vps codedrop 	One-time giveaway code in a channel
+/redeem 	Claim a VPS with a code
+/invites 	Your invite progress
 
-Edit `/opt/atyro-bot/.env`, then run `sudo systemctl restart atyro-bot`. A stopped server is not suspended, so its owner can start it again.
+Automatic protection
 
-## Node anti-miner (LXC only)
+Setting 	Default 	Meaning
+CPU_LIMIT / RAM_LIMIT 	40 	Stop above this percentage (0 = off)
+LIMIT_MINUTES 	7 	Consecutive minutes before stopping
+MINER_CPU / MINER_MINUTES 	90 / 3 	Suspected mining rule
+LIMIT_ACTION 	stop 	alert only notifies admins
+EXEMPT_IDS 	empty 	Server IDs to skip
 
-Run on each Proxmox node:
+Settings are in /opt/atyro-bot/.env. After editing, run sudo systemctl restart atyro-bot.
 
-```bash
+Pterodactyl
+
+/pterodactyl installs the panel and Wings on a member's VPS and sends the login by DM. It asks for the VPS IP, root password, panel domain, wings domain and Cloudflare Tunnel token.
+
+Domain 	Cloudflare service URL
+Panel 	http://localhost:80
+Wings 	http://localhost:8080
+
+The VPS needs a fresh Ubuntu 24.04 install with root password login. LXC also needs nesting=1,keyctl=1 on the node. Game ports are not carried by the tunnel.
+
+Node protection (optional)
+
+antiminer.sh and ramguard.sh run on the Proxmox node (LXC only):
+
 sudo install -m 755 antiminer.sh /usr/local/bin/antiminer.sh
 echo '* * * * * root /usr/local/bin/antiminer.sh' | sudo tee /etc/cron.d/antiminer
-```
 
-It detects known miner processes and stratum URLs. Renamed miners and KVM guests are not covered.
+Update
 
-## Logs
+cd ~/Vps-bot.-
+git pull
+sudo cp *.js ptero.sh /opt/atyro-bot/
+sudo systemctl restart atyro-bot
 
-```bash
-journalctl -u atyro-bot -f
-journalctl -t antiminer
-```
+Logs: journalctl -u atyro-bot -f
