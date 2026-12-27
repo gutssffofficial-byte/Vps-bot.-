@@ -58,6 +58,17 @@ const card = (title, text, color = COLOR.info) => new EmbedBuilder()
 
 const clean = s => s.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 50);
 
+// panels report node health in different shapes
+const nodeOnline = n => n.online === true || n.status?.uptime > 0 ||
+  /^(online|ok|up|healthy|active|connected|running)$/i.test(String(n.status));
+
+async function checkTemplate(o) {
+  const t = (await api('/admin/templates')).templates.find(x => x.id === o.getInteger('template'));
+  if (!t) throw new Error('Template not found on this node.');
+  if (t.node_id !== o.getInteger('node')) throw new Error('That template is not on the selected node. Choose the node first, then a template from the list.');
+  return t;
+}
+
 async function getServer(id) {
   const server = (await api('/dashboard')).servers.find(x => x.id === id);
   if (!server) throw new Error(`Server #${id} was not found.`);
@@ -309,14 +320,18 @@ const handlers = {
 
   async nodes() {
     const { nodes } = await api('/nodes/health');
-    return nodes.map(n => `${n.status === 'online' ? '🟢' : '🔴'} **${n.name}** · ${n.status}`).join('\n') || 'No nodes found.';
+    return nodes.map(n => {
+      if (nodeOnline(n)) return `🟢 **${n.name}** · online`;
+      const why = n.reason || n.error || n.message || `status: ${typeof n.status === 'string' ? n.status : 'unknown'}`;
+      console.log('Node offline:', n.name, why, 'fields:', Object.keys(n).join(','));
+      return `🔴 **${n.name}** · offline\n${String(why).slice(0, 200)}`;
+    }).join('\n') || 'No nodes found.';
   },
 
   // new panel account (novauser-N) + server
   async newuser(o) {
     // check the template first, so a failed deploy does not leave an unused account
-    const t = (await api('/admin/templates')).templates.find(x => x.id === o.getInteger('template'));
-    if (!t) throw new Error('Template not found.');
+    const t = await checkTemplate(o);
     if (t.available_ips === 0) throw new Error('This template has no free IP addresses.');
     const account = await createAccount(api);
     return provision(o, account.id, account);
@@ -326,6 +341,7 @@ const handlers = {
   async create(o) {
     const { user } = await api(`/users/email/${encodeURIComponent(o.getString('email'))}`);
     if (!user) throw new Error('No panel account exists for this email address. Use /vps newuser instead.');
+    await checkTemplate(o);
     return provision(o, user.id);
   },
 
@@ -345,9 +361,8 @@ const handlers = {
     const old = await getServer(o.getInteger('id'));
     const extraInfo = (await api(`/users/${old.user_id}/servers`)).servers?.find(x => x.id === old.id) || {};
     if (old.is_suspended || extraInfo.is_suspended) throw new Error('Unsuspend this server before relocating it.');
-    const t = (await api('/admin/templates')).templates.find(x => x.id === o.getInteger('template'));
-    if (!t) throw new Error('Template not found.');
-    if (t.node_id === old.node_id) throw new Error('Choose a template on a different node.');
+    const t = await checkTemplate(o);
+    if (t.node_id === old.node_id) throw new Error('This server is already on that node. Choose a different node.');
     if (t.type !== old.type) throw new Error(`Type mismatch: server is ${old.type}, template is ${t.type}.`);
 
     const name = clean(`${old.name}-${t.node_name}`);
@@ -413,11 +428,13 @@ const command = new SlashCommandBuilder()
   .addSubcommand(s => s.setName('nodes').setDescription('Show node status'))
   .addSubcommand(s => sizeOptions(s.setName('newuser').setDescription('New panel account + server')
     .addUserOption(member)
+    .addIntegerOption(pick('node', 'Node'))
     .addIntegerOption(pick('template', 'Template'))
     .addStringOption(opt('name', 'Server name'))))
   .addSubcommand(s => sizeOptions(s.setName('create').setDescription('Server for an existing account')
     .addUserOption(member)
     .addStringOption(opt('email', 'Existing panel account email'))
+    .addIntegerOption(pick('node', 'Node'))
     .addIntegerOption(pick('template', 'Template'))
     .addStringOption(opt('name', 'Server name'))))
   .addSubcommand(s => s.setName('suspend').setDescription('Suspend a server')
@@ -427,6 +444,7 @@ const command = new SlashCommandBuilder()
     .addIntegerOption(pick('id', 'Server')))
   .addSubcommand(s => s.setName('relocate').setDescription('Redeploy on another node (data is not copied)')
     .addIntegerOption(pick('id', 'Current server'))
+    .addIntegerOption(pick('node', 'Target node'))
     .addIntegerOption(pick('template', 'Template on the target node'))
     .addUserOption(member))
   .addSubcommand(s => s.setName('delete').setDescription('Permanently delete a server')
@@ -434,7 +452,7 @@ const command = new SlashCommandBuilder()
     .addIntegerOption(opt('confirm_vmid', 'Type the VMID to confirm')));
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds], allowedMentions: { parse: [] } });
-const rewards = require('./rewards')({ client, saved, save, api, deploy, sendDetails, createAccount, card, COLOR, BRAND, env });
+const rewards = require('./rewards')({ client, saved, save, api, deploy, sendDetails, createAccount, card, COLOR, BRAND, env, checkTemplate, nodeOnline });
 Object.assign(handlers, rewards.admin);
 Object.assign(TITLES, { happyhour: 'Happy Hour', createcode: 'Redeem Code Created', codedrop: 'Code Drop', deletecode: 'Redeem Code Deleted',
   setchannel: 'Activity Channel', livestatus: 'Live Status' });
@@ -444,12 +462,14 @@ command
     .addIntegerOption(opt('cap', 'Max doubled invites per user (default 10)', false)))
   .addSubcommand(s => sizeOptions(s.setName('createcode').setDescription('Create a VPS redeem code')
     .addStringOption(opt('name', 'Plan name'))
+    .addIntegerOption(pick('node', 'Node'))
     .addIntegerOption(pick('template', 'Template'))
     .addIntegerOption(opt('uses', 'How many users can redeem it'))
     .addIntegerOption(opt('hours', 'Code expires after this many hours'))))
   .addSubcommand(s => sizeOptions(s.setName('codedrop').setDescription('Drop a one-time VPS code in a channel')
     .addChannelOption(opt('channel', 'Where to drop it'))
     .addStringOption(opt('name', 'Plan name'))
+    .addIntegerOption(pick('node', 'Node'))
     .addIntegerOption(pick('template', 'Template')))
     .addIntegerOption(opt('hours', 'Expires after this many hours (default 24)', false)))
   .addSubcommand(s => s.setName('deletecode').setDescription('Delete a redeem code')
@@ -483,12 +503,19 @@ async function cached(path) {
 
 async function autocomplete(i) {
   const { name, value } = i.options.getFocused(true);
-  if (!admins.has(i.user.id) && !(name === 'template' && saved.vpsAdmins.includes(i.user.id))) return i.respond([]);
-  const items = name === 'template'
-    ? (await cached('/admin/templates')).templates.map(t => (
-        { value: t.id, name: `${t.name} | ${t.node_name} | ${t.available_ips} free IPs` }))
-    : (await cached('/dashboard')).servers.map(s => (
-        { value: s.id, name: `VMID ${s.vmid} | ${s.name} | ${s.owner_name} | ${s.node_name}` }));
+  if (!admins.has(i.user.id) && !(['template', 'node'].includes(name) && saved.vpsAdmins.includes(i.user.id))) return i.respond([]);
+  let items;
+  if (name === 'node') {
+    items = (await cached('/nodes/health')).nodes.map(n => ({ value: n.id, name: `${n.name} (${nodeOnline(n) ? 'online' : 'offline'})` }));
+  } else if (name === 'template') {
+    const node = Number(i.options.get?.('node')?.value) || 0;
+    items = (await cached('/admin/templates')).templates.filter(t => !node || t.node_id === node)
+      .map(t => ({ value: t.id, name: `${t.name} | ${t.node_name} | ${t.available_ips} free IPs` }));
+    if (!items.length) items = [{ value: 0, name: 'No template on this node. Create one in the panel.' }];
+  } else {
+    items = (await cached('/dashboard')).servers.map(s => (
+      { value: s.id, name: `VMID ${s.vmid} | ${s.name} | ${s.owner_name} | ${s.node_name}` }));
+  }
   const q = String(value).toLowerCase();
   await i.respond(items.filter(x => x.name.toLowerCase().includes(q)).slice(0, 25)
     .map(x => ({ value: x.value, name: x.name.slice(0, 100) })));
