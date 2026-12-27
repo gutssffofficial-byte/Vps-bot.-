@@ -23,6 +23,16 @@ command -v docker >/dev/null || curl -sSL https://get.docker.com/ | CHANNEL=stab
 systemctl enable --now docker >/dev/null 2>&1 || true
 docker run --rm hello-world >/dev/null 2>&1 || die "Docker cannot run here. Staff must enable nesting=1,keyctl=1 for this VPS."
 
+arch=$([[ $(uname -m) == x86_64 ]] && echo amd64 || echo arm64)
+if [[ -n ${TUNNEL_TOKEN:-} ]]; then
+  curl -sSL -o /tmp/cloudflared.deb "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$arch.deb"
+  dpkg -i /tmp/cloudflared.deb >/dev/null
+  cloudflared service uninstall >/dev/null 2>&1 || true
+  cloudflared service install "$TUNNEL_TOKEN" >/dev/null 2>&1 || die "The Cloudflare Tunnel token was not accepted."
+  sleep 5
+  systemctl is-active --quiet cloudflared || die "Cloudflare Tunnel did not start. Check the token."
+fi
+
 echo "STEP 2/5 Installing web server and database"
 apt-get install -y -qq nginx mariadb-server redis-server php8.3-{cli,fpm,gd,mysql,mbstring,bcmath,xml,curl,zip} unzip cron >/dev/null
 systemctl enable --now mariadb redis-server php8.3-fpm nginx cron >/dev/null 2>&1
@@ -84,7 +94,6 @@ ln -sf /etc/nginx/sites-available/pterodactyl.conf /etc/nginx/sites-enabled/
 systemctl restart nginx
 
 echo "STEP 4/5 Installing Wings"
-arch=$([[ $(uname -m) == x86_64 ]] && echo amd64 || echo arm64)
 curl -sSL -o /usr/local/bin/wings "https://github.com/pterodactyl/wings/releases/latest/download/wings_linux_$arch"
 chmod u+x /usr/local/bin/wings
 cat > /etc/systemd/system/wings.service <<'UNIT'
@@ -92,12 +101,14 @@ cat > /etc/systemd/system/wings.service <<'UNIT'
 Description=Pterodactyl Wings
 After=docker.service
 Requires=docker.service
+StartLimitIntervalSec=0
 [Service]
 User=root
 WorkingDirectory=/etc/pterodactyl
 LimitNOFILE=4096
 ExecStart=/usr/local/bin/wings
 Restart=on-failure
+RestartSec=15
 [Install]
 WantedBy=multi-user.target
 UNIT
@@ -105,11 +116,6 @@ systemctl daemon-reload
 systemctl enable --now pteroq >/dev/null 2>&1
 
 echo "STEP 5/5 Connecting Wings to the panel"
-if [[ -n ${TUNNEL_TOKEN:-} ]]; then
-  curl -sSL -o /tmp/cloudflared.deb "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$arch.deb"
-  dpkg -i /tmp/cloudflared.deb >/dev/null
-  cloudflared service install "$TUNNEL_TOKEN" >/dev/null 2>&1
-fi
 mem=$(( $(free -m | awk '/^Mem:/{print $2}') - 768 )); (( mem > 512 )) || mem=512
 disk=$(( $(df -m --output=size / | tail -n1) - 4096 )); (( disk > 1024 )) || disk=1024
 last_number() { grep -oE '[0-9]+' | tail -n1; }
@@ -123,9 +129,15 @@ for port in $(seq 25565 25575); do
 done
 mkdir -p /etc/pterodactyl
 php artisan p:node:configuration "$node" > /etc/pterodactyl/config.yml
+if [[ -n ${TUNNEL_TOKEN:-} ]]; then
+  # the tunnel sends the wings domain to port 8080; visitors still use 443
+  sed -i 's/^\( *\)port: 443$/\1port: 8080/' /etc/pterodactyl/config.yml
+  printf '\nignore_panel_config_updates: true\n' >> /etc/pterodactyl/config.yml
+fi
 systemctl enable --now wings >/dev/null 2>&1
 sleep 5
-systemctl is-active --quiet wings || die "Wings did not start. Run: journalctl -u wings -n 30"
+# with a tunnel, wings keeps retrying until the routes exist
+systemctl is-active --quiet wings || [[ -n ${TUNNEL_TOKEN:-} ]] || die "Wings did not start. Run: journalctl -u wings -n 30"
 echo "DONE $URL  Login: $ADMIN_EMAIL  Password: $ADMIN_PASS"
 exit 0
 }
