@@ -2,6 +2,7 @@
 const { randomBytes } = require('node:crypto');
 
 module.exports = x => {
+  const { checkTemplate = async () => {}, nodeOnline = n => n.status === 'online' } = x;
   const { client, saved, save, api, deploy, sendDetails, createAccount, card, COLOR, BRAND } = x;
   for (const k of ['invites', 'codes', 'accounts']) saved[k] ||= {};
   saved.joined ||= [];
@@ -84,7 +85,7 @@ module.exports = x => {
     try {
       const { nodes } = await api('/nodes/health');
       const channel = await client.channels.fetch(saved.status.channel);
-      const embed = card('🌐 Live Node Status', nodes.map(n => `${n.status === 'online' ? '🟢' : '🔴'} **${n.name}** · ${n.status}`).join('\n') +
+      const embed = card('🌐 Live Node Status', nodes.map(n => `${nodeOnline(n) ? '🟢' : '🔴'} **${n.name}** · ${nodeOnline(n) ? 'online' : 'offline'}`).join('\n') +
         `\n\nUpdated <t:${Math.floor(Date.now() / 1000)}:R>`);
       const old = saved.status.message && await channel.messages.fetch(saved.status.message).catch(() => null);
       if (old) await old.edit({ embeds: [embed] });
@@ -155,11 +156,13 @@ module.exports = x => {
       return text;
     },
     async createcode(o) {
+      await checkTemplate(o);
       const code = makeCode(o, o.getInteger('uses'), o.getInteger('hours'));
       const c = saved.codes[code];
       return `Code: \`${code}\`\nPlan: **${c.name}** · ${c.max} uses · expires <t:${Math.floor(c.until / 1000)}:R>\nUsers redeem it with \`/redeem\`.`;
     },
     async codedrop(o) {
+      await checkTemplate(o);
       const channel = await client.channels.fetch(o.getChannel('channel').id);
       const code = makeCode(o, 1, o.getInteger('hours') ?? 24);
       saved.codes[code].giveaway = true; // set before posting, so the role rule applies at once
